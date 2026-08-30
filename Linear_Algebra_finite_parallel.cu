@@ -16,13 +16,16 @@
 #include <atomic>
 #include <vector>
 #include <numeric>
+#include <cstring>
+#include <intrin.h>
 #include <iostream>
 #include <algorithm>
 #include <stdexcept>
 #include <exception>
 
 using namespace std;
-long long MOD = 10e9; //should be inside of INT32 range. It's GF so MOD must be a prime.
+long long MOD = 10e9 + 7; //should be inside of INT32 range. It's GF so MOD must be a prime.
+unsigned long long MOD_magic;
 long long primitive;
 vector<int> int_inverse;
 vector<int> seeds; // primitive ^ seeds[i] = i
@@ -39,6 +42,11 @@ inline long long get_rand(long long mod) {
     );
     uniform_int_distribution<long long> dist(0, mod - 1);
     return dist(rng);
+}
+
+inline long long fast_mod(long long val) { // no negative allowed
+    unsigned long long r = val - __umulh(val, MOD_magic) * MOD;
+    return r >= MOD ? r - MOD : r;
 }
 
 std::unique_ptr<tbb::spin_mutex[]> inverse_locks(new tbb::spin_mutex[1024]);
@@ -59,7 +67,8 @@ inline long long inverse(long long a) {
     while (r) {
         q = r1 / r2;
         r = r1 % r2;
-        t = (t1 - q * t2) % MOD;
+        long long qt2_mod = fast_mod(q * t2);
+        t = t1 - qt2_mod;
         if (t < 0) t += MOD;
         r1 = r2;  r2 = r;   t1 = t2;  t2 = t;
     }
@@ -75,8 +84,8 @@ inline long long power(long long a, long long n) {
     long long y = 1;
     while (n > 0) {
         if (n & 1)
-            y = (a * y) % MOD;
-        a = (a * a) % MOD;
+            y = fast_mod(a * y);
+        a = fast_mod(a * a);
         n >>= 1;
     }
     return y;
@@ -177,58 +186,102 @@ void writeData(const string& filename) {
 void Initiation() {
     string name = to_string(MOD) + ".bin";
     ifstream file1(name);
+    MOD_magic = (~0ULL) / MOD;
 
-    if (!file1) { // No file
-        int_inverse.assign(MOD, 0);
+    if (!file1) {
+        // 1. Prime factorization of MOD - 1
         MOD_decompose = decompose(MOD - 1);
         MOD_divisors = divisor(MOD - 1);
 
-        primitive = 0;
-        for (int i = 2; i < MOD; ++i) {
-            bool is_primitive = true;
-            for (int j = (int)MOD_divisors.size() - 2; j >= 1; --j) {
-                if (power(i, MOD_divisors[j]) == 1) {
-                    is_primitive = false;
-                    break;
-                }
-            }
-            if (is_primitive) {
-                primitive = i; // Found the smallest primitive root
-                break;
+        vector<long long> unique_prime_factors;
+        for (long long p : MOD_decompose) {
+            if (unique_prime_factors.empty() || unique_prime_factors.back() != p) {
+                unique_prime_factors.push_back(p);
             }
         }
 
-        seeds.assign(MOD, 0);
-        ones_roots.clear();
-        ones_roots.resize(MOD);
-        for (long long i = 1, t = primitive; i < MOD; ++i, t = (t * primitive) % MOD)
-            seeds[t] = (int)i;  // primitive ^ seeds[i] = i
+        // 2. Find primitive root with algebraic fast-paths & precomputed exponents
+        primitive = 0;
 
-        // Create an array of spin mutexes.
-        std::unique_ptr<tbb::spin_mutex[]> locks(new tbb::spin_mutex[MOD_divisors.size()]);
-        tbb::parallel_for(1LL, MOD, [&](long long i) {
-            for (int j = 0; j < (int)MOD_divisors.size() - 1; ++j) {
-                if (power(i, MOD_divisors[j]) == 1) {
-                    tbb::spin_mutex::scoped_lock lock(locks[j]);
-                    ones_roots[MOD_divisors[j]].push_back((int)i);
+        // Fast-path A: Fermat primes (e.g. 3, 5, 17, 257, 65537)
+        // If (MOD - 1) is a power of 2, the only prime factor is 2.
+        if (unique_prime_factors.size() == 1 && unique_prime_factors[0] == 2 && MOD > 5) {
+            primitive = 3;
+        }
+        // Fast-path B: Safe primes where MOD = 2q + 1 with q prime
+        // MOD - 1 has prime factors {2, q} where 2 * q == MOD - 1.
+        else if (unique_prime_factors.size() == 2 &&
+            unique_prime_factors[0] == 2 &&
+            (2 * unique_prime_factors[1] == MOD - 1)) {
+            if (MOD % 8 == 3) {
+                primitive = 2;
+            }
+            else if (MOD % 8 == 7) {
+                primitive = MOD - 2; // -2 mod MOD
+            }
+        }
+
+        // General search path (if fast-paths don't apply)
+        if (primitive == 0) {
+            // Precompute exponents (MOD - 1) / q to avoid 64-bit integer divisions inside the hot loop.
+            // Since decompose() extracts 2 first, unique_prime_factors[0] == 2, so exponents[0] == (MOD - 1) / 2.
+            // This immediately discards 50% of candidates (all quadratic residues) via Euler's criterion on the first check.
+            vector<long long> exponents;
+            exponents.reserve(unique_prime_factors.size());
+            for (long long q : unique_prime_factors) {
+                exponents.push_back((MOD - 1) / q);
+            }
+
+            for (long long i = 2; i < MOD; ++i) {
+                bool is_primitive = true;
+                for (long long exp : exponents) {
+                    if (power(i, exp) == 1) {
+                        is_primitive = false;
+                        break;
+                    }
+                }
+                if (is_primitive) {
+                    primitive = i;
+                    break;
                 }
             }
-            });
+        }
 
-        // ==========================================
-        // Precompute 1-Parameter Cubic Table (All MODs)
-        // M z^3 + z + 1 = 0
-        // ==========================================
+        // 3. Precompute discrete logarithms (seeds)
+        seeds.assign(MOD, 0);
+        for (long long i = 0, t = 1; i < MOD - 1; ++i, t = fast_mod(t * primitive)) {
+            seeds[t] = (int)i; // primitive^i = t
+        }
+
+        // 4. Precompute linear modular inverses in O(MOD)
+        int_inverse.assign(MOD, 0);
+        int_inverse[1] = 1;
+        for (long long i = 2; i < MOD; ++i) {
+            long long term = (MOD - (MOD / i)) * static_cast<long long>(int_inverse[MOD % i]);
+            int_inverse[i] = static_cast<int>(fast_mod(term));
+        }
+
+        // 5. Generate exact roots of unity directly via cyclic subgroups (O(sigma(MOD-1)))
+        ones_roots.clear();
+        ones_roots.resize(MOD);
+        for (long long d : MOD_divisors) {
+            if (d >= MOD) continue;
+            long long generator = power(primitive, (MOD - 1) / d);
+            ones_roots[d].reserve(d);
+            long long cur = 1;
+            for (long long k = 0; k < d; ++k) {
+                ones_roots[d].push_back((int)cur);
+                cur = fast_mod(cur * generator);
+            }
+        }
+
+        // 6. Precompute cubic_z using O(1) inverse
         cubic_z.assign(MOD, 0);
         for (long long z = 1; z < MOD; ++z) {
-            long long z3 = (z * z % MOD) * z % MOD;
-
-            // Fast inverse via primitive seeds (O(1)) instead of power()
-            long long z3_inv = power(primitive, MOD - 1 - seeds[z3]);
-
-            long long M = (MOD - z - 1) % MOD * z3_inv % MOD;
-            if (M < 0) M += MOD;
-
+            long long z_inv = int_inverse[z];
+            long long z3_inv = fast_mod(fast_mod(z_inv * z_inv) * z_inv);
+            long long M = MOD - z - 1;
+            M = fast_mod(M * z3_inv);
             cubic_z[M] = (int)z;
         }
 
@@ -258,219 +311,377 @@ inline void vector_print(const vector<long long> a) {
 }
 
 #define TILE_SIZE 16
-__global__ void matrixMulModTiledKernel(const long long* A, const long long* B, long long* C, int rowsA, int colsA, int colsB, long long mod) {
-    // Allocate Shared Memory for the tile
-    __shared__ long long tile_A[TILE_SIZE][TILE_SIZE];
-    __shared__ long long tile_B[TILE_SIZE][TILE_SIZE];
+#define GPU_MAX_RETRIES 3
+__global__ void matrixMulModTiledKernel(const unsigned int* __restrict__ A,
+    const unsigned int* __restrict__ B,
+    unsigned int* __restrict__ C,
+    int rowsA, int colsA, int colsB,
+    unsigned long long mod,
+    unsigned long long mod_magic) {
+
+    // +1 padding: skews 4-byte columns across banks, kills conflicts on tile_B column reads
+    __shared__ unsigned int tile_A[TILE_SIZE][TILE_SIZE + 1];
+    __shared__ unsigned int tile_B[TILE_SIZE][TILE_SIZE + 1];
 
     int row = blockIdx.y * TILE_SIZE + threadIdx.y;
     int col = blockIdx.x * TILE_SIZE + threadIdx.x;
 
     unsigned long long sum = 0;
 
-    // Loop over the tiles of the input matrices
-    for (int t = 0; t < (colsA + TILE_SIZE - 1) / TILE_SIZE; ++t) {
-        
-        // Load data into shared memory (with bounds checking)
-        if (row < rowsA && t * TILE_SIZE + threadIdx.x < colsA)
-            tile_A[threadIdx.y][threadIdx.x] = A[row * colsA + t * TILE_SIZE + threadIdx.x];
-        else
-            tile_A[threadIdx.y][threadIdx.x] = 0;
+    int numTiles = (colsA + TILE_SIZE - 1) / TILE_SIZE;
+    for (int t = 0; t < numTiles; ++t) {
 
-        if (t * TILE_SIZE + threadIdx.y < colsA && col < colsB)
-            tile_B[threadIdx.y][threadIdx.x] = B[(t * TILE_SIZE + threadIdx.y) * colsB + col];
-        else
-            tile_B[threadIdx.y][threadIdx.x] = 0;
+        int aCol = t * TILE_SIZE + threadIdx.x;
+        int bRow = t * TILE_SIZE + threadIdx.y;
 
-        __syncthreads(); // Wait for all threads to finish loading the tile
+        tile_A[threadIdx.y][threadIdx.x] =
+            (row < rowsA && aCol < colsA) ? A[row * colsA + aCol] : 0u;
+        tile_B[threadIdx.y][threadIdx.x] =
+            (bRow < colsA && col < colsB) ? B[bRow * colsB + col] : 0u;
 
-        // Multiply the tile
+        __syncthreads();
+
+#pragma unroll
         for (int k = 0; k < TILE_SIZE; ++k) {
+            // 32x32 -> 64 multiply: no 64-bit integer emulation
             sum += (unsigned long long)tile_A[threadIdx.y][k] * tile_B[k][threadIdx.x];
-            if (sum >> 61) sum %= mod; // Deferred modulo
+
+            // sum < 2^61 before add, product < 2^62 -> sum < 2^63: no wraparound
+            if (sum >> 61) {
+                unsigned long long q = __umul64hi(sum, mod_magic);
+                unsigned long long r = sum - q * mod;
+                if (r >= mod) r -= mod;
+                sum = r;
+            }
         }
 
-        __syncthreads(); // Wait before loading the next tile
+        __syncthreads();
     }
 
-    // Write final result to global memory
     if (row < rowsA && col < colsB) {
-        C[row * colsB + col] = sum % mod;
+        unsigned long long q = __umul64hi(sum, mod_magic);
+        unsigned long long r = sum - q * mod;
+        if (r >= mod) r -= mod;
+        C[row * colsB + col] = (unsigned int)r;
     }
 }
-inline vector<vector<long long>> operator*(const vector<vector<long long>>& a, const vector<vector<long long>>& b) {
+inline vector<vector<long long>> operator*(const vector<vector<long long>>& a,
+    const vector<vector<long long>>& b) {
     if (a.empty() || b.empty() || a[0].empty() || b[0].empty()) return {};
-    int rowsA = a.size(), colsA = a[0].size(), colsB = b[0].size();
+    int rowsA = (int)a.size(), colsA = (int)a[0].size(), colsB = (int)b[0].size();
 
-    if (colsA != b.size()) {
+    if ((size_t)colsA != b.size()) {
         throw std::invalid_argument("Matrix Multiplication Error: Matrix size does not match");
     }
 
-    // CPU fallback for small matrices
-    if (rowsA <= 20 && colsA <= 20 && colsB <= 20) {
-        vector<vector<long long>> R(rowsA, vector<long long>(colsB, 0));
-        for (int i = 0; i < rowsA; ++i) {
-            for (int k = 0; k < colsA; ++k) {
-                long long a_ik = a[i][k];
-                for (int j = 0; j < colsB; ++j)
-                    R[i][j] = (R[i][j] + a_ik * b[k][j]) % MOD;
+    bool use_gpu = !(rowsA <= 20 && colsA <= 20 && colsB <= 20);
+
+    // ---------------- GPU path ----------------
+    if (use_gpu) {
+        thread_local cudaStream_t stream = nullptr;
+        if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            stream = nullptr;
+            use_gpu = false; // no GPU available -> CPU
+        }
+
+        // Thread-local pinned staging buffers (geometric growth, raw pointers)
+        thread_local unsigned int* h_A = nullptr; thread_local size_t capA = 0;
+        thread_local unsigned int* h_B = nullptr; thread_local size_t capB = 0;
+        thread_local unsigned int* h_C = nullptr; thread_local size_t capC = 0;
+
+        size_t elemsA = (size_t)rowsA * colsA;
+        size_t elemsB = (size_t)colsA * colsB;
+        size_t elemsC = (size_t)rowsA * colsB;
+
+        if (use_gpu) {
+            if (elemsA > capA) {
+                if (h_A) cudaFreeHost(h_A);
+                capA = capA ? capA : 4096; while (capA < elemsA) capA <<= 1;
+                if (cudaMallocHost(&h_A, capA * sizeof(unsigned int)) != cudaSuccess) { h_A = nullptr; capA = 0; use_gpu = false; }
             }
         }
-        return R;
+        if (use_gpu) {
+            if (elemsB > capB) {
+                if (h_B) cudaFreeHost(h_B);
+                capB = capB ? capB : 4096; while (capB < elemsB) capB <<= 1;
+                if (cudaMallocHost(&h_B, capB * sizeof(unsigned int)) != cudaSuccess) { h_B = nullptr; capB = 0; use_gpu = false; }
+            }
+        }
+        if (use_gpu) {
+            if (elemsC > capC) {
+                if (h_C) cudaFreeHost(h_C);
+                capC = capC ? capC : 4096; while (capC < elemsC) capC <<= 1;
+                if (cudaMallocHost(&h_C, capC * sizeof(unsigned int)) != cudaSuccess) { h_C = nullptr; capC = 0; use_gpu = false; }
+            }
+        }
+
+        if (use_gpu) {
+            // Flatten + narrow to 32-bit (lossless: all values < MOD < 2^31)
+            for (int i = 0; i < rowsA; ++i) {
+                const long long* src = a[i].data();
+                unsigned int* dst = h_A + (size_t)i * colsA;
+                for (int j = 0; j < colsA; ++j) dst[j] = (unsigned int)src[j];
+            }
+            for (int i = 0; i < colsA; ++i) {
+                const long long* src = b[i].data();
+                unsigned int* dst = h_B + (size_t)i * colsB;
+                for (int j = 0; j < colsB; ++j) dst[j] = (unsigned int)src[j];
+            }
+
+            size_t bytesA = elemsA * sizeof(unsigned int);
+            size_t bytesB = elemsB * sizeof(unsigned int);
+            size_t bytesC = elemsC * sizeof(unsigned int);
+
+            dim3 threads(TILE_SIZE, TILE_SIZE);
+            dim3 blocks((colsB + TILE_SIZE - 1) / TILE_SIZE,
+                (rowsA + TILE_SIZE - 1) / TILE_SIZE);
+
+            // Retry loop: launch/exec failures are noted and re-executed
+            cudaError_t err = cudaErrorUnknown;
+            for (int attempt = 1; attempt <= GPU_MAX_RETRIES && stream; ++attempt) {
+                unsigned int* d_A = nullptr, * d_B = nullptr, * d_C = nullptr;
+                err = cudaSuccess;
+
+                if (err == cudaSuccess) err = cudaMallocAsync(&d_A, bytesA, stream);
+                if (err == cudaSuccess) err = cudaMallocAsync(&d_B, bytesB, stream);
+                if (err == cudaSuccess) err = cudaMallocAsync(&d_C, bytesC, stream);
+                if (err == cudaSuccess) err = cudaMemcpyAsync(d_A, h_A, bytesA, cudaMemcpyHostToDevice, stream);
+                if (err == cudaSuccess) err = cudaMemcpyAsync(d_B, h_B, bytesB, cudaMemcpyHostToDevice, stream);
+                if (err == cudaSuccess) {
+                    matrixMulModTiledKernel << <blocks, threads, 0, stream >> > (
+                        d_A, d_B, d_C, rowsA, colsA, colsB,
+                        (unsigned long long)MOD, MOD_magic);
+                    err = cudaGetLastError(); // launch failure
+                }
+                if (err == cudaSuccess) err = cudaMemcpyAsync(h_C, d_C, bytesC, cudaMemcpyDeviceToHost, stream);
+
+                if (d_A) cudaFreeAsync(d_A, stream);
+                if (d_B) cudaFreeAsync(d_B, stream);
+                if (d_C) cudaFreeAsync(d_C, stream);
+
+                // Sync surfaces async execution errors (illegal address, kernel fault, ...)
+                cudaError_t syncErr = cudaStreamSynchronize(stream);
+                if (err == cudaSuccess) err = syncErr;
+
+                if (err == cudaSuccess) break;
+
+                fprintf(stderr, "[GPU] matmul attempt %d/%d failed: %s. %s\n",
+                    attempt, GPU_MAX_RETRIES, cudaGetErrorString(err),
+                    attempt < GPU_MAX_RETRIES ? "Retrying..." : "Falling back to CPU.");
+
+                // Sticky errors poison pending work on the old stream: recreate it
+                cudaStreamDestroy(stream);
+                stream = nullptr;
+                cudaGetLastError(); // clear sticky state
+                if (attempt < GPU_MAX_RETRIES &&
+                    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+                    stream = nullptr; // context unusable -> CPU
+                }
+            }
+
+            if (err == cudaSuccess) {
+                // Widen back to long long
+                vector<vector<long long>> R(rowsA, vector<long long>(colsB));
+                for (int i = 0; i < rowsA; ++i) {
+                    const unsigned int* src = h_C + (size_t)i * colsB;
+                    long long* dst = R[i].data();
+                    for (int j = 0; j < colsB; ++j) dst[j] = (long long)src[j];
+                }
+                return R;
+            }
+            // fall through to CPU on total GPU failure
+        }
     }
 
-    // Flatten input arrays
-    vector<long long> flat_A(rowsA * colsA), flat_B(colsA * colsB);
-    for (int i = 0; i < rowsA; ++i) copy(a[i].begin(), a[i].end(), flat_A.begin() + i * colsA);
-    for (int i = 0; i < colsA; ++i) copy(b[i].begin(), b[i].end(), flat_B.begin() + i * colsB);
-
-    size_t bytesA = rowsA * colsA * sizeof(long long);
-    size_t bytesB = colsA * colsB * sizeof(long long);
-    size_t bytesC = rowsA * colsB * sizeof(long long);
-
-    // 1. Create stream
-    cudaStream_t stream;
-    cudaStreamCreate(&stream);
-
-    long long* d_A, * d_B, * d_C;
-    // 2. Async memory allocations
-    cudaMallocAsync(&d_A, bytesA, stream);
-    cudaMallocAsync(&d_B, bytesB, stream);
-    cudaMallocAsync(&d_C, bytesC, stream);
-
-    // 3. Async memory copies to Device
-    cudaMemcpyAsync(d_A, flat_A.data(), bytesA, cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_B, flat_B.data(), bytesB, cudaMemcpyHostToDevice, stream);
-
-    dim3 threads(16, 16);
-    dim3 blocks((colsB + 15) / 16, (rowsA + 15) / 16);
-
-    // 4. Launch kernel into stream
-    matrixMulModTiledKernel << <blocks, threads, 0, stream >> > (d_A, d_B, d_C, rowsA, colsA, colsB, MOD);
-
-    // 5. Async memory copy back to Host, then strictly sync ONLY this stream
-    vector<long long> flat_C(rowsA * colsB);
-    cudaMemcpyAsync(flat_C.data(), d_C, bytesC, cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
-
-    // Async memory free and stream destruction
-    cudaFreeAsync(d_A, stream);
-    cudaFreeAsync(d_B, stream);
-    cudaFreeAsync(d_C, stream);
-    cudaStreamDestroy(stream);
-
-    // Reconstruct 2D Vector
-    vector<vector<long long>> R(rowsA, vector<long long>(colsB));
+    // ---------------- CPU path (small matrices + guaranteed-correct fallback) ----------------
+    vector<vector<long long>> R(rowsA, vector<long long>(colsB, 0));
     for (int i = 0; i < rowsA; ++i) {
-        copy(flat_C.begin() + i * colsB, flat_C.begin() + (i + 1) * colsB, R[i].begin());
+        for (int k = 0; k < colsA; ++k) {
+            long long a_ik = a[i][k];
+            if (a_ik == 0) continue;
+            for (int j = 0; j < colsB; ++j) {
+                R[i][j] = fast_mod(R[i][j] + a_ik * b[k][j]);
+            }
+        }
     }
-
     return R;
 }
 
 #define TILE_SIZE2 256
-__global__ void matrixVectorMulModKernel(const long long* __restrict__ A, const long long* __restrict__ B, long long* __restrict__ C, int rowsA, int colsA, long long mod) {
+__global__ void matrixVectorMulModKernel(const unsigned int* __restrict__ A,
+    const unsigned int* __restrict__ B,
+    unsigned int* __restrict__ C,
+    int rowsA, int colsA,
+    unsigned long long mod,
+    unsigned long long mod_magic) {
+
     int row = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned long long sum = 0;
 
-    // Loop over vector B in TILE_SIZE chunks
-    for (int t = 0; t < (colsA + TILE_SIZE2 - 1) / TILE_SIZE2; ++t) {
+    __shared__ unsigned int shared_B[TILE_SIZE2];
 
-        // Allocate shared memory for the chunk of vector B
-        __shared__ long long shared_B[TILE_SIZE2];
+    int numTiles = (colsA + TILE_SIZE2 - 1) / TILE_SIZE2;
+    for (int t = 0; t < numTiles; ++t) {
 
-        // Let the threads cooperatively load a chunk of B into shared memory
+        // Cooperative load of B chunk (uniform loop bound: all threads reach syncs)
         int b_idx = t * TILE_SIZE2 + threadIdx.x;
         if (b_idx < colsA) {
             shared_B[threadIdx.x] = B[b_idx];
         }
 
-        // Wait for all threads in the block to finish loading shared_B
         __syncthreads();
 
-        // Compute the partial dot product using the ultra-fast shared memory
         if (row < rowsA) {
             int limit = (t + 1) * TILE_SIZE2 > colsA ? colsA - t * TILE_SIZE2 : TILE_SIZE2;
+            const unsigned int* aRow = A + (size_t)row * colsA + t * TILE_SIZE2;
+
+#pragma unroll
             for (int j = 0; j < limit; ++j) {
-                sum += (unsigned long long)A[row * colsA + t * TILE_SIZE2 + j] * shared_B[j];
-                if (sum >> 61) sum %= mod; // Deferred modulo trick
+                // 32x32 -> 64 multiply, 64-bit accumulate
+                sum += (unsigned long long)aRow[j] * shared_B[j];
+
+                // sum < 2^61 before add, product < 2^62 -> sum < 2^63: no wraparound
+                if (sum >> 61) {
+                    unsigned long long q = __umul64hi(sum, mod_magic);
+                    unsigned long long r = sum - q * mod;
+                    if (r >= mod) r -= mod;
+                    sum = r;
+                }
             }
         }
 
-        // Wait for all threads to finish computing before overwriting shared_B in the next loop
         __syncthreads();
     }
 
-    // Write final result to global memory
     if (row < rowsA) {
-        C[row] = sum % mod;
+        unsigned long long q = __umul64hi(sum, mod_magic);
+        unsigned long long r = sum - q * mod;
+        if (r >= mod) r -= mod;
+        C[row] = (unsigned int)r;
     }
 }
-inline vector<long long> operator*(const vector<vector<long long>>& a, const vector<long long>& b) {
+inline vector<long long> operator*(const vector<vector<long long>>& a,
+    const vector<long long>& b) {
     if (a.empty() || a[0].empty() || b.empty()) return {};
     if (a[0].size() != b.size()) {
         throw std::invalid_argument("Matrix Vector Multiplication Error: Matrix and Vector's size do not match");
     }
 
-    int rowsA = a.size(), colsA = a[0].size();
+    int rowsA = (int)a.size(), colsA = (int)a[0].size();
 
-    // CPU fallback for small workloads
-    if (rowsA <= 20 && colsA <= 20) {
-        vector<long long> R(rowsA, 0);
-        for (int i = 0; i < rowsA; ++i) {
-            unsigned long long sum = 0;
-            for (int j = 0; j < colsA; ++j) {
-                sum += (unsigned long long)a[i][j] * b[j];
-                // Fixed: Apply the fast deferred modulo trick to the CPU as well!
-                if (sum >> 61) sum %= MOD;
-            }
-            R[i] = sum % MOD;
+    bool use_gpu = !(rowsA <= 100 && colsA <= 100);
+
+    // ---------------- GPU path ----------------
+    if (use_gpu) {
+        thread_local cudaStream_t stream = nullptr;
+        if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            stream = nullptr;
+            use_gpu = false;
         }
-        return R;
+
+        // Thread-local pinned staging buffers (geometric growth, raw pointers)
+        thread_local unsigned int* h_A = nullptr; thread_local size_t capA = 0;
+        thread_local unsigned int* h_B = nullptr; thread_local size_t capB = 0;
+        thread_local unsigned int* h_C = nullptr; thread_local size_t capC = 0;
+
+        size_t elemsA = (size_t)rowsA * colsA;
+        size_t elemsB = (size_t)colsA;
+        size_t elemsC = (size_t)rowsA;
+
+        if (use_gpu && elemsA > capA) {
+            if (h_A) cudaFreeHost(h_A);
+            capA = capA ? capA : 4096; while (capA < elemsA) capA <<= 1;
+            if (cudaMallocHost(&h_A, capA * sizeof(unsigned int)) != cudaSuccess) { h_A = nullptr; capA = 0; use_gpu = false; }
+        }
+        if (use_gpu && elemsB > capB) {
+            if (h_B) cudaFreeHost(h_B);
+            capB = capB ? capB : 4096; while (capB < elemsB) capB <<= 1;
+            if (cudaMallocHost(&h_B, capB * sizeof(unsigned int)) != cudaSuccess) { h_B = nullptr; capB = 0; use_gpu = false; }
+        }
+        if (use_gpu && elemsC > capC) {
+            if (h_C) cudaFreeHost(h_C);
+            capC = capC ? capC : 4096; while (capC < elemsC) capC <<= 1;
+            if (cudaMallocHost(&h_C, capC * sizeof(unsigned int)) != cudaSuccess) { h_C = nullptr; capC = 0; use_gpu = false; }
+        }
+
+        if (use_gpu) {
+            // Flatten + narrow to 32-bit (lossless: all values < MOD < 2^31)
+            for (int i = 0; i < rowsA; ++i) {
+                const long long* src = a[i].data();
+                unsigned int* dst = h_A + (size_t)i * colsA;
+                for (int j = 0; j < colsA; ++j) dst[j] = (unsigned int)src[j];
+            }
+            for (int j = 0; j < colsA; ++j) h_B[j] = (unsigned int)b[j];
+
+            size_t bytesA = elemsA * sizeof(unsigned int);
+            size_t bytesB = elemsB * sizeof(unsigned int);
+            size_t bytesC = elemsC * sizeof(unsigned int);
+
+            int threads = TILE_SIZE2;
+            int blocks = (rowsA + threads - 1) / threads;
+
+            // Retry loop: launch/exec failures are noted and re-executed
+            cudaError_t err = cudaErrorUnknown;
+            for (int attempt = 1; attempt <= GPU_MAX_RETRIES && stream; ++attempt) {
+                unsigned int* d_A = nullptr, * d_B = nullptr, * d_C = nullptr;
+                err = cudaSuccess;
+
+                if (err == cudaSuccess) err = cudaMallocAsync(&d_A, bytesA, stream);
+                if (err == cudaSuccess) err = cudaMallocAsync(&d_B, bytesB, stream);
+                if (err == cudaSuccess) err = cudaMallocAsync(&d_C, bytesC, stream);
+                if (err == cudaSuccess) err = cudaMemcpyAsync(d_A, h_A, bytesA, cudaMemcpyHostToDevice, stream);
+                if (err == cudaSuccess) err = cudaMemcpyAsync(d_B, h_B, bytesB, cudaMemcpyHostToDevice, stream);
+                if (err == cudaSuccess) {
+                    matrixVectorMulModKernel << <blocks, threads, 0, stream >> > (
+                        d_A, d_B, d_C, rowsA, colsA,
+                        (unsigned long long)MOD, MOD_magic);
+                    err = cudaGetLastError(); // launch failure
+                }
+                if (err == cudaSuccess) err = cudaMemcpyAsync(h_C, d_C, bytesC, cudaMemcpyDeviceToHost, stream);
+
+                if (d_A) cudaFreeAsync(d_A, stream);
+                if (d_B) cudaFreeAsync(d_B, stream);
+                if (d_C) cudaFreeAsync(d_C, stream);
+
+                cudaError_t syncErr = cudaStreamSynchronize(stream);
+                if (err == cudaSuccess) err = syncErr;
+
+                if (err == cudaSuccess) break;
+
+                fprintf(stderr, "[GPU] matvec attempt %d/%d failed: %s. %s\n",
+                    attempt, GPU_MAX_RETRIES, cudaGetErrorString(err),
+                    attempt < GPU_MAX_RETRIES ? "Retrying..." : "Falling back to CPU.");
+
+                cudaStreamDestroy(stream);
+                stream = nullptr;
+                cudaGetLastError(); // clear sticky state
+                if (attempt < GPU_MAX_RETRIES &&
+                    cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+                    stream = nullptr; // context unusable -> CPU
+                }
+            }
+
+            if (err == cudaSuccess) {
+                vector<long long> R(rowsA);
+                for (int i = 0; i < rowsA; ++i) R[i] = (long long)h_C[i];
+                return R;
+            }
+            // fall through to CPU on total GPU failure
+        }
     }
 
-    // Flatten A
-    vector<long long> flat_A(rowsA * colsA), R(rowsA);
+    // ---------------- CPU path (small workloads + guaranteed-correct fallback) ----------------
+    vector<long long> R(rowsA, 0);
     for (int i = 0; i < rowsA; ++i) {
-        copy(a[i].begin(), a[i].end(), flat_A.begin() + i * colsA);
+        unsigned long long sum = 0;
+        const long long* ai = a[i].data();
+        for (int j = 0; j < colsA; ++j) {
+            if (ai[j] == 0 || b[j] == 0) continue;
+            sum += (unsigned long long)ai[j] * (unsigned long long)b[j];
+            if (sum >> 61) sum = fast_mod(sum);
+        }
+        R[i] = fast_mod(sum);
     }
-
-    size_t bytesA = rowsA * colsA * sizeof(long long);
-    size_t bytesB = colsA * sizeof(long long);
-    size_t bytesC = rowsA * sizeof(long long);
-
-    long long* d_A, * d_B, * d_C;
-
-    // Dedicated stream for TBB concurrency
-    cudaStream_t stream;
-    cudaStreamCreate(&stream);
-
-    // Async memory allocations
-    cudaMallocAsync(&d_A, bytesA, stream);
-    cudaMallocAsync(&d_B, bytesB, stream);
-    cudaMallocAsync(&d_C, bytesC, stream);
-
-    // Async transfers to device
-    cudaMemcpyAsync(d_A, flat_A.data(), bytesA, cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_B, b.data(), bytesB, cudaMemcpyHostToDevice, stream);
-
-    // Launch tiled kernel into the stream
-    int threads = TILE_SIZE; // Matches TILE_SIZE for optimal shared memory loading
-    int blocks = (rowsA + threads - 1) / threads;
-    matrixVectorMulModKernel << <blocks, threads, 0, stream >> > (d_A, d_B, d_C, rowsA, colsA, MOD);
-
-    // Async transfer back to host
-    cudaMemcpyAsync(R.data(), d_C, bytesC, cudaMemcpyDeviceToHost, stream);
-
-    // CPU waits ONLY for this specific stream to finish
-    cudaStreamSynchronize(stream);
-
-    // Async cleanup
-    cudaFreeAsync(d_A, stream);
-    cudaFreeAsync(d_B, stream);
-    cudaFreeAsync(d_C, stream);
-    cudaStreamDestroy(stream);
-
     return R;
 }
 inline long long operator * (const vector<long long>& a, const vector<long long>& b) {
@@ -480,16 +691,16 @@ inline long long operator * (const vector<long long>& a, const vector<long long>
     unsigned long long sum = 0;
     for (size_t i = 0; i < a.size(); ++i) {
         sum += (unsigned long long)a[i] * b[i];
-        if (i & 1)  sum %= MOD;
+        if (sum >> 61)  sum = fast_mod(sum);
     }
-    return sum % MOD;
+    return fast_mod(sum);
 }
 inline vector<long long> operator * (const long long a, const vector<long long>& b) {
     if (a == 0) return vector<long long>(b.size(), 0);
     if (a == 1) return b;
     vector<long long> R(b.size());
     for (auto i = 0; i < b.size(); ++i)
-        R[i] = (a * b[i]) % MOD;
+        R[i] = fast_mod(a * b[i]);
     return R;
 }
 inline vector<vector<long long>> operator * (const long long a, const vector<vector<long long>>& b) {
@@ -500,7 +711,7 @@ inline vector<vector<long long>> operator * (const long long a, const vector<vec
     vector<vector<long long>> R(rows, vector<long long>(cols));
     for (int i = 0; i < rows; ++i)
         for (int j = 0; j < cols; ++j)
-            R[i][j] = (a * b[i][j]) % MOD;
+            R[i][j] = fast_mod(a * b[i][j]);
     return R;
 }
 inline vector<vector<long long>> operator + (const vector<vector<long long>>& a, const vector<vector<long long>>& b) {
@@ -587,7 +798,7 @@ inline vector<long long> Extended_Euclid(long long a, long long b) {
     }
     return { r1,s1,t1 };
 }
-__global__ void initIdentityKernel(long long* I, int n) {
+__global__ void initIdentityKernel(unsigned int* I, int n) {
     int r = blockIdx.y * blockDim.y + threadIdx.y;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (r < n && c < n) I[r * n + c] = (r == c) ? 1 : 0;
@@ -631,14 +842,14 @@ inline vector<vector<long long>> matrix_transpose_tiled(const vector<vector<long
 }
 inline vector<vector<long long>> matrix_power_gpu(const vector<vector<long long>>& a, unsigned long long p) {
     if (a.empty() || a[0].empty()) return {};
-    int N = a.size();
+    int N = (int)a.size();
 
-    // CPU fallback for small matrices (avoids GPU launch latency)
+    // ---------------- CPU fallback for small matrices ----------------
     if (N <= 20) {
-        vector<vector<long long>> res = I_n(N); // Your existing identity function
+        vector<vector<long long>> res = I_n(N); // Assumes I_n returns long long identity
         vector<vector<long long>> base = a;
         while (p) {
-            if (p & 1) res = res * base; // Uses the CPU fallback inside operator*
+            if (p & 1) res = res * base;
             p >>= 1;
             if (!p) break;
             base = base * base;
@@ -646,71 +857,127 @@ inline vector<vector<long long>> matrix_power_gpu(const vector<vector<long long>
         return res;
     }
 
-    // Flatten input matrix
-    vector<long long> flat_a(N * N);
-    for (int i = 0; i < N; ++i) {
-        copy(a[i].begin(), a[i].end(), flat_a.begin() + i * N);
+    // ---------------- Stream & Environment Setup ----------------
+    thread_local cudaStream_t stream = nullptr;
+    bool use_gpu = true;
+    if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        stream = nullptr;
+        use_gpu = false;
     }
 
-    size_t bytes = N * N * sizeof(long long);
+    size_t elems = (size_t)N * N;
+    size_t bytes = elems * sizeof(unsigned int);
 
-    // Dedicated stream for TBB concurrency
-    cudaStream_t stream;
-    cudaStreamCreate(&stream);
+    // Thread-local pinned memory buffers for fast PCIe transfers
+    thread_local unsigned int* h_A = nullptr; thread_local size_t capA = 0;
+    thread_local unsigned int* h_res = nullptr; thread_local size_t capRes = 0;
 
-    long long* d_A, * d_res, * d_temp;
-    cudaMallocAsync(&d_A, bytes, stream);
-    cudaMallocAsync(&d_res, bytes, stream);
-    cudaMallocAsync(&d_temp, bytes, stream); // Workspace buffer
-
-    // Copy base matrix to device
-    cudaMemcpyAsync(d_A, flat_a.data(), bytes, cudaMemcpyHostToDevice, stream);
-
-    // Initialize d_res as Identity Matrix directly on the GPU
-    dim3 threads(16, 16);
-    dim3 blocks((N + 15) / 16, (N + 15) / 16);
-    initIdentityKernel << <blocks, threads, 0, stream >> > (d_res, N);
-
-    // ---------------------------------------------------------
-    // THE KERNEL LOOP (Zero PCIe Transfers here!)
-    // ---------------------------------------------------------
-    while (p) {
-        if (p & 1) {
-            // d_temp = d_res * d_A
-            matrixMulModTiledKernel << <blocks, threads, 0, stream >> > (d_res, d_A, d_temp, N, N, N, MOD);
-            // Swap pointers: d_res now holds the new result, d_temp becomes the free buffer
-            std::swap(d_res, d_temp);
+    if (use_gpu) {
+        if (elems > capA) {
+            if (h_A) cudaFreeHost(h_A);
+            capA = capA ? capA : 4096; while (capA < elems) capA <<= 1;
+            if (cudaMallocHost(&h_A, capA * sizeof(unsigned int)) != cudaSuccess) { h_A = nullptr; capA = 0; use_gpu = false; }
         }
+        if (elems > capRes) {
+            if (h_res) cudaFreeHost(h_res);
+            capRes = capRes ? capRes : 4096; while (capRes < elems) capRes <<= 1;
+            if (cudaMallocHost(&h_res, capRes * sizeof(unsigned int)) != cudaSuccess) { h_res = nullptr; capRes = 0; use_gpu = false; }
+        }
+    }
+
+    // ---------------- GPU Execution Path ----------------
+    if (use_gpu) {
+        // Flatten and narrow to 32-bit unsigned int
+        for (int i = 0; i < N; ++i) {
+            const long long* src = a[i].data();
+            unsigned int* dst = h_A + (size_t)i * N;
+            for (int j = 0; j < N; ++j) dst[j] = (unsigned int)src[j];
+        }
+
+        dim3 threads(TILE_SIZE, TILE_SIZE);
+        dim3 blocks((N + TILE_SIZE - 1) / TILE_SIZE, (N + TILE_SIZE - 1) / TILE_SIZE);
+
+        cudaError_t err = cudaErrorUnknown;
+
+        // Fault-tolerant retry loop wrapping the entire exponentiation
+        for (int attempt = 1; attempt <= GPU_MAX_RETRIES && stream; ++attempt) {
+            unsigned int* d_A = nullptr, * d_res = nullptr, * d_temp = nullptr;
+            err = cudaSuccess;
+
+            if (err == cudaSuccess) err = cudaMallocAsync(&d_A, bytes, stream);
+            if (err == cudaSuccess) err = cudaMallocAsync(&d_res, bytes, stream);
+            if (err == cudaSuccess) err = cudaMallocAsync(&d_temp, bytes, stream);
+            if (err == cudaSuccess) err = cudaMemcpyAsync(d_A, h_A, bytes, cudaMemcpyHostToDevice, stream);
+            if (err == cudaSuccess) {
+                initIdentityKernel << <blocks, threads, 0, stream >> > (d_res, N);
+                err = cudaGetLastError();
+            }
+
+            unsigned long long current_p = p;
+
+            // Exponentiation Kernel Loop (Zero host-device synchronizations here)
+            while (current_p) {
+                if (current_p & 1) {
+                    matrixMulModTiledKernel << <blocks, threads, 0, stream >> > (
+                        d_res, d_A, d_temp, N, N, N, (unsigned long long)MOD, MOD_magic);
+                    std::swap(d_res, d_temp);
+                }
+                current_p >>= 1;
+                if (!current_p) break;
+
+                matrixMulModTiledKernel << <blocks, threads, 0, stream >> > (
+                    d_A, d_A, d_temp, N, N, N, (unsigned long long)MOD, MOD_magic);
+                std::swap(d_A, d_temp);
+            }
+
+            // Check for launch errors once after queueing all kernels
+            if (err == cudaSuccess) err = cudaGetLastError();
+            if (err == cudaSuccess) err = cudaMemcpyAsync(h_res, d_res, bytes, cudaMemcpyDeviceToHost, stream);
+
+            // Clean up exact allocations (swap permutation makes this 100% safe)
+            if (d_A) cudaFreeAsync(d_A, stream);
+            if (d_res) cudaFreeAsync(d_res, stream);
+            if (d_temp) cudaFreeAsync(d_temp, stream);
+
+            cudaError_t syncErr = cudaStreamSynchronize(stream);
+            if (err == cudaSuccess) err = syncErr;
+
+            if (err == cudaSuccess) break;
+
+            fprintf(stderr, "[GPU] matrix_power attempt %d/%d failed: %s. %s\n",
+                attempt, GPU_MAX_RETRIES, cudaGetErrorString(err),
+                attempt < GPU_MAX_RETRIES ? "Retrying..." : "Falling back to CPU.");
+
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+            cudaGetLastError(); // Clear sticky state
+            if (attempt < GPU_MAX_RETRIES && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+                stream = nullptr;
+            }
+        }
+
+        // ---------------- Reconstruct & Widen Result ----------------
+        if (err == cudaSuccess) {
+            vector<vector<long long>> R(N, vector<long long>(N));
+            for (int i = 0; i < N; ++i) {
+                const unsigned int* src = h_res + (size_t)i * N;
+                long long* dst = R[i].data();
+                for (int j = 0; j < N; ++j) dst[j] = (long long)src[j];
+            }
+            return R;
+        }
+        // Fall through to CPU on total failure
+    }
+
+    // ---------------- Final CPU Fallback (Total GPU Failure) ----------------
+    vector<vector<long long>> res = I_n(N);
+    vector<vector<long long>> base = a;
+    while (p) {
+        if (p & 1) res = res * base; // Uses robust operator* implementation
         p >>= 1;
         if (!p) break;
-
-        // d_temp = d_A * d_A
-        matrixMulModTiledKernel << <blocks, threads, 0, stream >> > (d_A, d_A, d_temp, N, N, N, MOD);
-        // Swap pointers: d_A now holds the squared matrix, d_temp becomes the free buffer
-        std::swap(d_A, d_temp);
+        base = base * base;
     }
-
-    // ---------------------------------------------------------
-    // Retrieve Final Result
-    // ---------------------------------------------------------
-    vector<long long> flat_res(N * N);
-
-    // We only copy memory BACK to the CPU when the entire exponentiation is done
-    cudaMemcpyAsync(flat_res.data(), d_res, bytes, cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream); // CPU waits here
-
-    // Async cleanup
-    cudaFreeAsync(d_A, stream);
-    cudaFreeAsync(d_res, stream);
-    cudaFreeAsync(d_temp, stream);
-    cudaStreamDestroy(stream);
-
-    // Reconstruct 2D matrix
-    vector<vector<long long>> res(N, vector<long long>(N));
-    for (int i = 0; i < N; ++i) {
-        copy(flat_res.begin() + i * N, flat_res.begin() + (i + 1) * N, res[i].begin());
-    }
-
     return res;
 }
 inline vector<vector<long long>> matrix_power(vector<vector<long long>> a, unsigned long long n) {
@@ -726,23 +993,25 @@ inline vector<vector<long long>> matrix_power(vector<vector<long long>> a, unsig
 inline void matrix_chop(vector<vector<vector<long long>>>& M, const vector<vector<long long>>& F, const vector<int>& list) {
     M.reserve(M.size() + list.size());
     size_t p = 0;
+
     for (size_t i = 0; i < list.size(); ++i) {
         size_t block_size = list[i];
         if (p + block_size > F.size() || p + block_size > F[0].size()) {
             throw std::invalid_argument("Matrix Chop Error: Block bounds exceed matrix dimensions");
         }
 
-        vector<vector<long long>> block(block_size, vector<long long>(block_size));
+        vector<vector<long long>> block;
+        block.reserve(block_size); // Pre-allocate the outer vector to avoid reallocations
+
         for (size_t j = 0; j < block_size; ++j) {
-            // Source Start: F[row].begin() + column_offset
-            // Source End: F[row].begin() + column_offset + block_size
-            // Destination: block[j].begin()
-            copy(
+            // Emplace back directly constructs the row vector using iterators.
+            // This allocates and copies the data in one step, skipping the zero-initialization!
+            block.emplace_back(
                 F[j + p].begin() + p,
-                F[j + p].begin() + p + block_size,
-                block[j].begin()
+                F[j + p].begin() + p + block_size
             );
         }
+
         M.push_back(move(block));
         p += block_size;
     }
@@ -770,9 +1039,9 @@ inline vector<vector<long long>> matrix_partial_multiply(const vector<vector<lon
                 unsigned long long sum = 0;
                 for (size_t k = 0; k < block_size; ++k) {
                     sum += (unsigned long long)A[j][p + k] * B_block_T[l][k];
-                    if (k & 1)  sum %= MOD;
+                    if (sum >> 61)  sum = fast_mod(sum);
                 }
-                R[j][p + l] = (R[j][p + l] + sum) % MOD;
+                R[j][p + l] = fast_mod(R[j][p + l] + sum);
             }
         }
         p += block_size;
@@ -799,26 +1068,26 @@ __device__ long long inverse_gpu(long long a, long long m) {
 // ------------------------------------------------------------------
 // 1. Pivot Search 
 // ------------------------------------------------------------------
-__global__ void findPivotKernel(const long long* A, int m, int cols_A, int static_row, const int* d_dynamic_row, int col, int* out_pivot_row, long long* out_pivot_val, const int* d_info) {
-    if (d_info != nullptr && *d_info != 0) return;
-
-    // Use dynamic row if provided (Rank/NullSpace), otherwise static (Inverse/Det)
-    int current_row = (d_dynamic_row != nullptr) ? *d_dynamic_row : static_row;
+__global__ void findPivotKernel(const unsigned int* A, int m, int cols_A, int static_row, const int* d_dynamic_row, int col, int* out_pivot_row, unsigned int* out_pivot_val, const int* d_info) {
+    bool skip = (d_info != nullptr && *d_info != 0);
 
     __shared__ int min_row;
     if (threadIdx.x == 0) min_row = m;
     __syncthreads();
 
-    if (current_row < m) {
-        for (int r = current_row + threadIdx.x; r < m; r += blockDim.x) {
-            if (A[r * cols_A + col] != 0) {
-                atomicMin(&min_row, r);
+    if (!skip) {
+        int current_row = (d_dynamic_row != nullptr) ? *d_dynamic_row : static_row;
+        if (current_row < m) {
+            for (int r = current_row + threadIdx.x; r < m; r += blockDim.x) {
+                if (A[r * cols_A + col] != 0) {
+                    atomicMin(&min_row, r);
+                }
             }
         }
     }
     __syncthreads();
 
-    if (threadIdx.x == 0) {
+    if (!skip && threadIdx.x == 0) {
         *out_pivot_row = min_row;
         if (out_pivot_val != nullptr) {
             if (min_row < m) *out_pivot_val = A[min_row * cols_A + col];
@@ -831,23 +1100,23 @@ __global__ void findPivotKernel(const long long* A, int m, int cols_A, int stati
 // 2. Row Swap 
 // ------------------------------------------------------------------
 template <bool HAS_AUG>
-__global__ void swapRowsKernel(long long* A, long long* B, int m, int cols_A, int cols_B, int static_row, const int* d_dynamic_row, const int* d_pivot_row, const int* d_info) {
-    if (d_info != nullptr && *d_info != 0) return;
+__global__ void swapRowsKernel(unsigned int* A, unsigned int* B, int m, int cols_A, int cols_B, int static_row, const int* d_dynamic_row, const int* d_pivot_row, const int* d_info) {
+    if (d_info != nullptr && *d_info != 0) return; 
 
     int pivot_row = *d_pivot_row;
-    if (pivot_row == m) return; // No pivot found in this column, skip
+    if (pivot_row == m) return; 
 
     int current_row = (d_dynamic_row != nullptr) ? *d_dynamic_row : static_row;
-    if (current_row == pivot_row) return; // Already in place
+    if (current_row == pivot_row) return; 
 
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < cols_A) {
-        long long t = A[current_row * cols_A + c];
+        unsigned int t = A[current_row * cols_A + c];
         A[current_row * cols_A + c] = A[pivot_row * cols_A + c];
         A[pivot_row * cols_A + c] = t;
     }
     if (HAS_AUG && c < cols_B) {
-        long long t = B[current_row * cols_B + c];
+        unsigned int t = B[current_row * cols_B + c];
         B[current_row * cols_B + c] = B[pivot_row * cols_B + c];
         B[pivot_row * cols_B + c] = t;
     }
@@ -857,45 +1126,63 @@ __global__ void swapRowsKernel(long long* A, long long* B, int m, int cols_A, in
 // 3. Normalize Pivot Row 
 // ------------------------------------------------------------------
 template <bool HAS_AUG>
-__global__ void normalizePivotRowKernel(long long* A, long long* B, int m, int cols_A, int cols_B, int static_row, const int* d_dynamic_row, int pivot_col, const int* d_pivot_row, long long mod, const long long* d_pivot_val, const int* d_info) {
-    if (d_info != nullptr && *d_info != 0) return;
-    if (*d_pivot_row == m) return;
+__global__ void normalizePivotRowKernel(unsigned int* A, unsigned int* B, int m, int cols_A, int cols_B,
+    int static_row, const int* d_dynamic_row, int pivot_col,
+    const int* d_pivot_row, unsigned long long mod, unsigned long long mod_magic,
+    const unsigned int* d_pivot_val, const int* d_info) {
 
-    int current_row = (d_dynamic_row != nullptr) ? *d_dynamic_row : static_row;
+    bool skip = (d_info != nullptr && *d_info != 0) || (*d_pivot_row == m);
 
-    __shared__ long long inv;
-    if (threadIdx.x == 0) {
-        // [FIX]: Read the safely isolated pivot value. No read-after-write hazard!
-        inv = inverse_gpu(*d_pivot_val, mod);
+    __shared__ unsigned long long inv;
+    if (threadIdx.x == 0 && !skip) {
+        // Compute inverse in 64-bit, store for block
+        inv = (unsigned long long)inverse_gpu((long long)*d_pivot_val, (long long)mod);
     }
     __syncthreads();
 
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < cols_A) {
-        A[current_row * cols_A + c] = (A[current_row * cols_A + c] * inv) % mod;
-    }
-    if (HAS_AUG && c < cols_B) {
-        B[current_row * cols_B + c] = (B[current_row * cols_B + c] * inv) % mod;
+    if (!skip) {
+        int current_row = (d_dynamic_row != nullptr) ? *d_dynamic_row : static_row;
+        int c = blockIdx.x * blockDim.x + threadIdx.x;
+
+        if (c < cols_A) {
+            unsigned long long val = static_cast<unsigned long long>(A[current_row * cols_A + c]) * inv;
+            unsigned long long q = __umul64hi(val, mod_magic);
+            unsigned long long r = val - q * mod;
+            if (r >= mod) r -= mod;
+            A[current_row * cols_A + c] = (unsigned int)r; // Narrow back to 32-bit
+        }
+        if (HAS_AUG && c < cols_B) {
+            unsigned long long val = static_cast<unsigned long long>(B[current_row * cols_B + c]) * inv;
+            unsigned long long q = __umul64hi(val, mod_magic);
+            unsigned long long r = val - q * mod;
+            if (r >= mod) r -= mod;
+            B[current_row * cols_B + c] = (unsigned int)r; // Narrow back to 32-bit
+        }
     }
 }
 
 // ------------------------------------------------------------------
 // 4. Compute Multipliers 
 // ------------------------------------------------------------------
-__global__ void computeMultipliersKernel(const long long* A, int m, int cols_A, int static_row, const int* d_dynamic_row, int pivot_col, const int* d_pivot_row, long long mod, long long* multipliers, bool both_directions, const int* d_info) {
+__global__ void computeMultipliersKernel(const unsigned int* A, int m, int cols_A,
+    int static_row, const int* d_dynamic_row,
+    int pivot_col, const int* d_pivot_row,
+    unsigned long long mod, unsigned int* multipliers,
+    bool both_directions, const int* d_info) {
+
     if (d_info != nullptr && *d_info != 0) return;
-    if (*d_pivot_row == m) return; // No pivot found, skip
+    if (*d_pivot_row == m) return;
 
     int current_row = (d_dynamic_row != nullptr) ? *d_dynamic_row : static_row;
-
     int j = blockIdx.x * blockDim.x + threadIdx.x;
+
     if (j < m) {
         if (j == current_row || (!both_directions && j < current_row)) {
             multipliers[j] = 0;
         }
         else {
-            long long val = A[j * cols_A + pivot_col];
-            multipliers[j] = (val == 0) ? 0 : (mod - val) % mod;
+            unsigned int val = A[j * cols_A + pivot_col];
+            multipliers[j] = (val == 0) ? 0u : (unsigned int)(mod - val);
         }
     }
 }
@@ -904,9 +1191,13 @@ __global__ void computeMultipliersKernel(const long long* A, int m, int cols_A, 
 // 5. Eliminate Rows 
 // ------------------------------------------------------------------
 template <bool HAS_AUG>
-__global__ void eliminateRowsKernel(long long* A, long long* B, int m, int cols_A, int cols_B, int static_row, const int* d_dynamic_row, const int* d_pivot_row, const long long* multipliers, long long mod, const int* d_info) {
+__global__ void eliminateRowsKernel(unsigned int* A, unsigned int* B, int m, int cols_A, int cols_B,
+    int static_row, const int* d_dynamic_row, const int* d_pivot_row,
+    const unsigned int* multipliers, unsigned long long mod, unsigned long long mod_magic,
+    const int* d_info) {
+
     if (d_info != nullptr && *d_info != 0) return;
-    if (*d_pivot_row == m) return; // No pivot found, skip
+    if (*d_pivot_row == m) return;
 
     int current_row = (d_dynamic_row != nullptr) ? *d_dynamic_row : static_row;
 
@@ -914,13 +1205,29 @@ __global__ void eliminateRowsKernel(long long* A, long long* B, int m, int cols_
     int c = blockIdx.x * blockDim.x + threadIdx.x;
 
     if (r < m) {
-        long long mul = multipliers[r];
+        unsigned long long mul = multipliers[r];
         if (mul != 0) {
             if (c < cols_A) {
-                A[r * cols_A + c] = (A[r * cols_A + c] + A[current_row * cols_A + c] * mul) % mod;
+                // Widen to 64-bit for safe math
+                unsigned long long val = static_cast<unsigned long long>(A[r * cols_A + c]) +
+                    static_cast<unsigned long long>(A[current_row * cols_A + c]) * mul;
+
+                unsigned long long q = __umul64hi(val, mod_magic);
+                unsigned long long rem = val - q * mod;
+                if (rem >= mod) rem -= mod;
+
+                A[r * cols_A + c] = (unsigned int)rem; // Narrow back to 32-bit
             }
             if (HAS_AUG && c < cols_B) {
-                B[r * cols_B + c] = (B[r * cols_B + c] + B[current_row * cols_B + c] * mul) % mod;
+                // Widen to 64-bit for safe math
+                unsigned long long val = static_cast<unsigned long long>(B[r * cols_B + c]) +
+                    static_cast<unsigned long long>(B[current_row * cols_B + c]) * mul;
+
+                unsigned long long q = __umul64hi(val, mod_magic);
+                unsigned long long rem = val - q * mod;
+                if (rem >= mod) rem -= mod;
+
+                B[r * cols_B + c] = (unsigned int)rem;
             }
         }
     }
@@ -929,27 +1236,40 @@ __global__ void eliminateRowsKernel(long long* A, long long* B, int m, int cols_
 // ------------------------------------------------------------------
 // HELPER: Update State for Determinant / Inverse
 // ------------------------------------------------------------------
-__global__ void updateDetInfoKernel(const int* d_pivot_row, const long long* d_pivot_val, int static_row, int m, long long* d_det, int* d_info, long long mod) {
+__global__ void updateDetInfoKernel(const int* d_pivot_row, const unsigned int* d_pivot_val,
+    int static_row, int m, unsigned int* d_det, int* d_info,
+    unsigned long long mod, unsigned long long mod_magic) {
+
     if (d_info != nullptr && *d_info != 0) return;
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    if (threadIdx.x != 0 || blockIdx.x != 0) return; // Strictly single-threaded
 
     if (*d_pivot_row == m) {
-        if (d_info != nullptr) *d_info = 1; // Flag Singular
-        if (d_det != nullptr) *d_det = 0;   // Det is 0
+        if (d_info != nullptr) *d_info = 1;
+        if (d_det != nullptr) *d_det = 0u; // 32-bit zero
     }
     else if (d_det != nullptr) {
-        if (*d_pivot_row != static_row) {
-            *d_det = (mod - *d_det) % mod;  // Swap flips sign
+        // Swap flips sign: mod - det
+        if (*d_pivot_row != static_row && *d_det != 0) {
+            *d_det = (unsigned int)(mod - *d_det);
         }
-        *d_det = (*d_det * (*d_pivot_val)) % mod;
+
+        // Multiply by pivot value (Widen to 64-bit for safe Barrett reduction)
+        unsigned long long val = static_cast<unsigned long long>(*d_det) *
+            static_cast<unsigned long long>(*d_pivot_val);
+
+        unsigned long long q = __umul64hi(val, mod_magic);
+        unsigned long long r = val - q * mod;
+        if (r >= mod) r -= mod;
+
+        *d_det = (unsigned int)r; // Narrow back to 32-bit for global memory
     }
 }
 
 // ------------------------------------------------------------------
 // HELPER: Update State for Rank / Null Space
 // ------------------------------------------------------------------
-__global__ void updateRankStateKernel(const int* d_pivot_row, int m, int col, int* d_dynamic_row, int* d_piv_array) {
-    // Only increment row and record pivot if a valid pivot was found
+__global__ void updateRankStateKernel(const int* d_pivot_row, int m, int col,
+    int* d_dynamic_row, int* d_piv_array) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     if (*d_pivot_row < m) {
         if (d_piv_array != nullptr) {
@@ -964,85 +1284,148 @@ __global__ void updateRankStateKernel(const int* d_pivot_row, int m, int col, in
 
 inline size_t matrix_rank_gpu(const vector<vector<long long>>& A_2D) {
     if (A_2D.empty() || A_2D[0].empty()) return 0;
-    int m = A_2D.size(), n = A_2D[0].size();
+    int m = (int)A_2D.size();
+    int n = (int)A_2D[0].size();
 
-    vector<long long> flat_A(m * n);
-    for (int i = 0; i < m; ++i) {
-        copy(A_2D[i].begin(), A_2D[i].end(), flat_A.begin() + i * n);
+    // ---------------------------------------------------------
+    // 1. Thread-Local Stream & Pinned Memory Caching
+    // ---------------------------------------------------------
+    thread_local cudaStream_t stream = nullptr;
+    if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        stream = nullptr;
     }
 
-    cudaStream_t stream;
-    cudaStreamCreate(&stream); // Independent stream
+    size_t elems = (size_t)m * n;
+    size_t bytesA = elems * sizeof(unsigned int);
 
-    long long* d_A, * d_mults, * d_pivot_val; // [FIX]: Added d_pivot_val
-    int* d_pivot_row, * d_row;
-    int* h_rank;
+    // Persistently cached pinned memory for uint mapping
+    thread_local unsigned int* h_A = nullptr;
+    thread_local size_t capA = 0;
+    thread_local int* h_rank = nullptr;
 
-    // Async memory allocations
-    cudaMallocAsync(&d_A, m * n * sizeof(long long), stream);
-    cudaMallocAsync(&d_mults, m * sizeof(long long), stream);
-    cudaMallocAsync(&d_pivot_row, sizeof(int), stream);
-    cudaMallocAsync(&d_pivot_val, sizeof(long long), stream); // [FIX]: Allocate pivot value isolator
+    if (stream) {
+        if (elems > capA) {
+            if (h_A) cudaFreeHost(h_A);
+            capA = capA ? capA : 4096; while (capA < elems) capA <<= 1;
+            if (cudaMallocHost(&h_A, capA * sizeof(unsigned int)) != cudaSuccess) { h_A = nullptr; capA = 0; stream = nullptr; }
+        }
+        if (!h_rank) {
+            if (cudaMallocHost(&h_rank, sizeof(int)) != cudaSuccess) { h_rank = nullptr; stream = nullptr; }
+        }
+    }
 
-    // NEW: Device-side row counter to break CPU dependency
-    cudaMallocAsync(&d_row, sizeof(int), stream);
-    cudaMallocHost(&h_rank, sizeof(int)); // Pinned memory
+    // Flatten directly into pinned memory, narrowing from long long to unsigned int
+    if (h_A) {
+        for (int i = 0; i < m; ++i) {
+            const long long* src = A_2D[i].data();
+            unsigned int* dst = h_A + i * n;
+            for (int j = 0; j < n; ++j) {
+                dst[j] = (unsigned int)src[j];
+            }
+        }
+    }
+    else {
+        throw std::runtime_error("Matrix Rank Error: Failed to allocate host pinned memory.");
+    }
 
-    // Initialize state
-    cudaMemsetAsync(d_row, 0, sizeof(int), stream);
-    cudaMemcpyAsync(d_A, flat_A.data(), m * n * sizeof(long long), cudaMemcpyHostToDevice, stream);
-
+    // ---------------------------------------------------------
+    // 2. GPU Grid Settings
+    // ---------------------------------------------------------
     int threads1D = 256;
     int blocks1D = (n + threads1D - 1) / threads1D;
     int blocksMult = (m + threads1D - 1) / threads1D;
-    dim3 threads2D(16, 16), blocks2D((n + 15) / 16, (m + 15) / 16);
+    dim3 threads2D(16, 16);
+    dim3 blocks2D((n + 15) / 16, (m + 15) / 16);
 
-    // ENTIRE LOOP QUEUED ASYNCHRONOUSLY
-    // CPU runs through this in microseconds. If d_row reaches m, 
-    // the kernels gracefully short-circuit without crashing.
-    for (int col = 0; col < n; ++col) {
-        // [FIX]: Reset pivot row to -1 to prevent phantom pivots on free columns
-        cudaMemsetAsync(d_pivot_row, -1, sizeof(int), stream);
+    cudaError_t err = cudaErrorUnknown;
+    size_t final_rank = 0;
 
-        // 1. Find pivot using dynamic d_row, saving value to d_pivot_val
-        findPivotKernel << <1, 256, 0, stream >> > (
-            d_A, m, n, 0, d_row, col, d_pivot_row, d_pivot_val, nullptr);
+    // ---------------------------------------------------------
+    // 3. Fault-Tolerant Execution Loop
+    // ---------------------------------------------------------
+    for (int attempt = 1; attempt <= GPU_MAX_RETRIES && stream; ++attempt) {
+        err = cudaSuccess;
 
-        // 2. Math kernels conditionally execute based on d_pivot_row
-        swapRowsKernel<false> << <blocks1D, threads1D, 0, stream >> > (
-            d_A, nullptr, m, n, 0, 0, d_row, d_pivot_row, nullptr);
+        unsigned int* d_A = nullptr, * d_mults = nullptr, * d_pivot_val = nullptr;
+        int* d_pivot_row = nullptr, * d_row = nullptr;
 
-        // [FIX]: Pass d_pivot_val so all blocks read the original uncorrupted value
-        normalizePivotRowKernel<false> << <blocks1D, threads1D, 0, stream >> > (
-            d_A, nullptr, m, n, 0, 0, d_row, col, d_pivot_row, MOD, d_pivot_val, nullptr);
+        // Async Allocations (Sizes shifted to unsigned int)
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_A, bytesA, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_mults, m * sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_row, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_val, sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_row, sizeof(int), stream);
 
-        computeMultipliersKernel << <blocksMult, threads1D, 0, stream >> > (
-            d_A, m, n, 0, d_row, col, d_pivot_row, MOD, d_mults, false, nullptr);
+        // State Initialization
+        if (err == cudaSuccess) err = cudaMemsetAsync(d_row, 0, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(d_A, h_A, bytesA, cudaMemcpyHostToDevice, stream);
 
-        eliminateRowsKernel<false> << <blocks2D, threads2D, 0, stream >> > (
-            d_A, nullptr, m, n, 0, 0, d_row, d_pivot_row, d_mults, MOD, nullptr);
+        // ENTIRE LOOP QUEUED ASYNCHRONOUSLY
+        if (err == cudaSuccess) {
+            for (int col = 0; col < n; ++col) {
 
-        // 3. Increment d_row AT THE END of the iteration if a pivot was successfully found
-        updateRankStateKernel << <1, 1, 0, stream >> > (
-            d_pivot_row, m, col, d_row, nullptr);
+                findPivotKernel << <1, 256, 0, stream >> > (
+                    d_A, m, n, 0, d_row, col, d_pivot_row, d_pivot_val, nullptr);
+
+                swapRowsKernel<false> << <blocks1D, threads1D, 0, stream >> > (
+                    d_A, nullptr, m, n, 0, 0, d_row, d_pivot_row, nullptr);
+
+                normalizePivotRowKernel<false> << <blocks1D, threads1D, 0, stream >> > (
+                    d_A, nullptr, m, n, 0, 0, d_row, col, d_pivot_row,
+                    (unsigned long long)MOD, MOD_magic, d_pivot_val, nullptr);
+
+                computeMultipliersKernel << <blocksMult, threads1D, 0, stream >> > (
+                    d_A, m, n, 0, d_row, col, d_pivot_row,
+                    (unsigned long long)MOD, d_mults, false, nullptr);
+
+                eliminateRowsKernel<false> << <blocks2D, threads2D, 0, stream >> > (
+                    d_A, nullptr, m, n, 0, 0, d_row, d_pivot_row, d_mults,
+                    (unsigned long long)MOD, MOD_magic, nullptr);
+
+                updateRankStateKernel << <1, 1, 0, stream >> > (
+                    d_pivot_row, m, col, d_row, nullptr);
+            }
+
+            err = cudaGetLastError();
+        }
+
+        // Retrieve answer asynchronously
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(h_rank, d_row, sizeof(int), cudaMemcpyDeviceToHost, stream);
+        }
+
+        // Clean up device memory
+        if (d_A) cudaFreeAsync(d_A, stream);
+        if (d_mults) cudaFreeAsync(d_mults, stream);
+        if (d_pivot_row) cudaFreeAsync(d_pivot_row, stream);
+        if (d_pivot_val) cudaFreeAsync(d_pivot_val, stream);
+        if (d_row) cudaFreeAsync(d_row, stream);
+
+        // ONE SINGLE SYNCHRONIZATION POINT
+        cudaError_t syncErr = cudaStreamSynchronize(stream);
+        if (err == cudaSuccess) err = syncErr;
+
+        if (err == cudaSuccess) {
+            final_rank = (size_t)(*h_rank);
+            break;
+        }
+
+        fprintf(stderr, "[GPU] matrix_rank attempt %d/%d failed: %s.\n",
+            attempt, GPU_MAX_RETRIES, cudaGetErrorString(err));
+
+        cudaStreamDestroy(stream);
+        stream = nullptr;
+        cudaGetLastError(); // Clear sticky state
+        if (attempt < GPU_MAX_RETRIES && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            stream = nullptr;
+        }
     }
 
-    // ONLY SYNC ONCE AT THE VERY END to retrieve the rank (which is exactly the final d_row value)
-    cudaMemcpyAsync(h_rank, d_row, sizeof(int), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) {
+        throw std::runtime_error("Matrix Rank Error: GPU Execution Failed.");
+    }
 
-    size_t rank = *h_rank;
-
-    // Cleanup asynchronously
-    cudaFreeAsync(d_A, stream);
-    cudaFreeAsync(d_mults, stream);
-    cudaFreeAsync(d_pivot_row, stream);
-    cudaFreeAsync(d_pivot_val, stream); // [FIX]: Free isolated pivot value
-    cudaFreeAsync(d_row, stream);
-    cudaFreeHost(h_rank);
-    cudaStreamDestroy(stream);
-
-    return rank;
+    return final_rank;
 }
 inline size_t matrix_rank(const vector<vector<long long>>& A_2D) {
     if (A_2D.empty() || A_2D[0].empty()) return 0;
@@ -1065,7 +1448,7 @@ inline size_t matrix_rank(const vector<vector<long long>>& A_2D) {
 
         long long inv = inverse(A[row * n + col]);
         for (size_t k = col; k < n; ++k)
-            A[row * n + k] = (A[row * n + k] * inv) % MOD;
+            A[row * n + k] = fast_mod(A[row * n + k] * inv);
 
         tbb::parallel_for(tbb::blocked_range<size_t>(row + 1, m),
             [&](const tbb::blocked_range<size_t>& r) {
@@ -1073,7 +1456,7 @@ inline size_t matrix_rank(const vector<vector<long long>>& A_2D) {
                     long long factor = A[j * n + col];
                     if (factor == 0) continue; // Optimization: Skip if already 0
                     for (size_t k = col; k < n; ++k) {
-                        long long sub = (A[row * n + k] * factor) % MOD;
+                        long long sub = fast_mod(A[row * n + k] * factor);
                         A[j * n + k] -= sub;
                         if (A[j * n + k] < 0) A[j * n + k] += MOD;
                     }
@@ -1085,86 +1468,178 @@ inline size_t matrix_rank(const vector<vector<long long>>& A_2D) {
     return rank;
 }
 inline vector<vector<long long>> matrix_inverse_gpu(const vector<vector<long long>>& A_2D) {
-    int n = A_2D.size();
-    size_t bytes = n * n * sizeof(long long);
-
-    // Flat arrays
-    vector<long long> flat_A(n * n), flat_I(n * n);
-    for (int i = 0; i < n; ++i) {
-        copy(A_2D[i].begin(), A_2D[i].end(), flat_A.begin() + i * n);
+    if (A_2D.empty() || A_2D[0].empty()) return {};
+    int n = (int)A_2D.size();
+    if (n != (int)A_2D[0].size()) {
+        throw std::invalid_argument("Matrix Inverse Error: Matrix must be square.");
     }
 
-    // 1. Create independent stream for this TBB thread
-    cudaStream_t stream;
-    cudaStreamCreate(&stream);
-
-    long long* d_A, * d_I, * d_mults, * d_pivot_val; // [FIX]: Added d_pivot_val
-    int* d_pivot, * d_info;
-
-    // 2. Async Allocations (No thread blocking, extremely fast)
-    cudaMallocAsync(&d_A, bytes, stream);
-    cudaMallocAsync(&d_I, bytes, stream);
-    cudaMallocAsync(&d_mults, n * sizeof(long long), stream);
-    cudaMallocAsync(&d_pivot, sizeof(int), stream);
-    cudaMallocAsync(&d_info, sizeof(int), stream);
-    cudaMallocAsync(&d_pivot_val, sizeof(long long), stream); // [FIX]: Allocate d_pivot_val
-
-    cudaMemcpyAsync(d_A, flat_A.data(), bytes, cudaMemcpyHostToDevice, stream);
-    cudaMemsetAsync(d_info, 0, sizeof(int), stream);
-
-    // Concise thread configs
-    dim3 b1D((n + 255) / 256), t1D(256);
-    dim3 b2D((n + 15) / 16, (n + 15) / 16), t2D(16, 16);
-
-    initIdentityKernel << <b2D, t2D, 0, stream >> > (d_I, n);
-
-    // 3. ENTIRE PIPELINE QUEUED ASYNCHRONOUSLY
-    for (int p = 0; p < n; ++p) {
-        // [FIX]: Pass d_pivot_val to capture the pivot mathematically safely
-        findPivotKernel << <1, 256, 0, stream >> > (d_A, n, n, p, nullptr, p, d_pivot, d_pivot_val, d_info);
-
-        // Optional: Pass it to DetInfoKernel as well for consistency
-        updateDetInfoKernel << <1, 1, 0, stream >> > (d_pivot, d_pivot_val, p, n, nullptr, d_info, MOD);
-
-        swapRowsKernel<true> << <b1D, t1D, 0, stream >> > (d_A, d_I, n, n, n, p, nullptr, d_pivot, d_info);
-
-        // [FIX]: Pass d_pivot_val into the normalizer to prevent read-after-write block hazards
-        normalizePivotRowKernel<true> << <b1D, t1D, 0, stream >> > (d_A, d_I, n, n, n, p, nullptr, p, d_pivot, MOD, d_pivot_val, d_info);
-
-        computeMultipliersKernel << <b1D, t1D, 0, stream >> > (d_A, n, n, p, nullptr, p, d_pivot, MOD, d_mults, true, d_info);
-        eliminateRowsKernel<true> << <b2D, t2D, 0, stream >> > (d_A, d_I, n, n, n, p, nullptr, d_pivot, d_mults, MOD, d_info);
+    // ---------------------------------------------------------
+    // 1. Thread-Local Stream & Pinned Memory Caching
+    // ---------------------------------------------------------
+    thread_local cudaStream_t stream = nullptr;
+    if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        stream = nullptr;
     }
 
-    // Standard stack variable, no expensive OS allocations needed
-    int h_info_val = 0;
+    size_t elems = (size_t)n * n;
+    size_t bytesA = elems * sizeof(unsigned int);
 
-    // 4. Fetch the result and the error flag
-    // (Copying to pageable memory blocks the host, which is fine since we sync immediately after)
-    cudaMemcpyAsync(&h_info_val, d_info, sizeof(int), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(flat_I.data(), d_I, bytes, cudaMemcpyDeviceToHost, stream);
+    // Persistently cached pinned memory (uint mapping)
+    thread_local unsigned int* h_A = nullptr;
+    thread_local unsigned int* h_I = nullptr;
+    thread_local size_t cap = 0;
+    thread_local int* h_info_val = nullptr;
 
-    // 5. The ONLY synchronization point
-    cudaStreamSynchronize(stream);
+    if (stream) {
+        if (elems > cap) {
+            if (h_A) cudaFreeHost(h_A);
+            if (h_I) cudaFreeHost(h_I);
+            cap = cap ? cap : 4096; while (cap < elems) cap <<= 1;
 
-    // 6. Queue Async Cleanups BEFORE throwing any exceptions
-    cudaFreeAsync(d_A, stream);
-    cudaFreeAsync(d_I, stream);
-    cudaFreeAsync(d_mults, stream);
-    cudaFreeAsync(d_pivot, stream);
-    cudaFreeAsync(d_info, stream);
-    cudaFreeAsync(d_pivot_val, stream); // [FIX]: Cleanup new pointer
-    cudaStreamDestroy(stream);
-
-    // 7. Safe Error Check
-    if (h_info_val == 1) {
-        printf("Matrix is singular\n");
-        throw std::invalid_argument("Matrix is singular");
+            if (cudaMallocHost(&h_A, cap * sizeof(unsigned int)) != cudaSuccess) { h_A = nullptr; cap = 0; stream = nullptr; }
+            if (cudaMallocHost(&h_I, cap * sizeof(unsigned int)) != cudaSuccess) { h_I = nullptr; cap = 0; stream = nullptr; }
+        }
+        if (!h_info_val) {
+            if (cudaMallocHost(&h_info_val, sizeof(int)) != cudaSuccess) { h_info_val = nullptr; stream = nullptr; }
+        }
     }
 
-    // Construct final output
+    // Flatten directly into pinned memory, narrowing from long long to unsigned int
+    if (h_A && h_I && h_info_val) {
+        for (int i = 0; i < n; ++i) {
+            const long long* src = A_2D[i].data();
+            unsigned int* dst = h_A + i * n;
+            for (int j = 0; j < n; ++j) {
+                dst[j] = (unsigned int)src[j];
+            }
+        }
+    }
+    else {
+        throw std::runtime_error("Matrix Inverse Error: Failed to allocate host pinned memory.");
+    }
+
+    // ---------------------------------------------------------
+    // 2. GPU Grid Settings
+    // ---------------------------------------------------------
+    int threads1D = 256;
+    int blocks1D = (n + threads1D - 1) / threads1D;
+    dim3 t2D(16, 16);
+    dim3 b2D((n + 15) / 16, (n + 15) / 16);
+
+    cudaError_t err = cudaErrorUnknown;
+    bool is_singular = false;
+
+    // ---------------------------------------------------------
+    // 3. Fault-Tolerant Execution Loop
+    // ---------------------------------------------------------
+    for (int attempt = 1; attempt <= GPU_MAX_RETRIES && stream; ++attempt) {
+        err = cudaSuccess;
+        is_singular = false;
+
+        unsigned int* d_A = nullptr, * d_I = nullptr, * d_mults = nullptr, * d_pivot_val = nullptr;
+        int* d_pivot = nullptr, * d_info = nullptr;
+
+        // Async Allocations
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_A, bytesA, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_I, bytesA, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_mults, n * sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_info, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_val, sizeof(unsigned int), stream);
+
+        // State Initialization
+        if (err == cudaSuccess) err = cudaMemcpyAsync(d_A, h_A, bytesA, cudaMemcpyHostToDevice, stream);
+        if (err == cudaSuccess) err = cudaMemsetAsync(d_info, 0, sizeof(int), stream);
+
+        if (err == cudaSuccess) {
+            initIdentityKernel << <b2D, t2D, 0, stream >> > (d_I, n);
+            err = cudaGetLastError();
+        }
+
+        // ENTIRE PIPELINE QUEUED ASYNCHRONOUSLY
+        if (err == cudaSuccess) {
+            for (int p = 0; p < n; ++p) {
+
+                findPivotKernel << <1, 256, 0, stream >> > (
+                    d_A, n, n, p, nullptr, p, d_pivot, d_pivot_val, d_info);
+
+                // Note: d_det is passed as nullptr because we only care about singularity (d_info)
+                updateDetInfoKernel << <1, 1, 0, stream >> > (
+                    d_pivot, d_pivot_val, p, n, nullptr, d_info,
+                    (unsigned long long)MOD, MOD_magic);
+
+                swapRowsKernel<true> << <blocks1D, threads1D, 0, stream >> > (
+                    d_A, d_I, n, n, n, p, nullptr, d_pivot, d_info);
+
+                normalizePivotRowKernel<true> << <blocks1D, threads1D, 0, stream >> > (
+                    d_A, d_I, n, n, n, p, nullptr, p, d_pivot,
+                    (unsigned long long)MOD, MOD_magic, d_pivot_val, d_info);
+
+                computeMultipliersKernel << <blocks1D, threads1D, 0, stream >> > (
+                    d_A, n, n, p, nullptr, p, d_pivot,
+                    (unsigned long long)MOD, d_mults, true, d_info);
+
+                eliminateRowsKernel<true> << <b2D, t2D, 0, stream >> > (
+                    d_A, d_I, n, n, n, p, nullptr, d_pivot, d_mults,
+                    (unsigned long long)MOD, MOD_magic, d_info);
+            }
+            err = cudaGetLastError();
+        }
+
+        // Retrieve error flag and inverted matrix asynchronously
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_info_val, d_info, sizeof(int), cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(h_I, d_I, bytesA, cudaMemcpyDeviceToHost, stream);
+
+        // Clean up device memory BEFORE synchronization
+        if (d_A) cudaFreeAsync(d_A, stream);
+        if (d_I) cudaFreeAsync(d_I, stream);
+        if (d_mults) cudaFreeAsync(d_mults, stream);
+        if (d_pivot) cudaFreeAsync(d_pivot, stream);
+        if (d_info) cudaFreeAsync(d_info, stream);
+        if (d_pivot_val) cudaFreeAsync(d_pivot_val, stream);
+
+        // ONE SINGLE SYNCHRONIZATION POINT
+        cudaError_t syncErr = cudaStreamSynchronize(stream);
+        if (err == cudaSuccess) err = syncErr;
+
+        if (err == cudaSuccess) {
+            is_singular = (*h_info_val == 1);
+            break;
+        }
+
+        // ---------------------------------------------------------
+        // Recovery Protocol
+        // ---------------------------------------------------------
+        fprintf(stderr, "[GPU] matrix_inverse attempt %d/%d failed: %s.\n",
+            attempt, GPU_MAX_RETRIES, cudaGetErrorString(err));
+
+        cudaStreamDestroy(stream);
+        stream = nullptr;
+        cudaGetLastError(); // Clear sticky state
+        if (attempt < GPU_MAX_RETRIES && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            stream = nullptr;
+        }
+    }
+
+    if (err != cudaSuccess) {
+        throw std::runtime_error("Matrix Inverse Error: GPU Execution Failed.");
+    }
+
+    if (is_singular) {
+        throw std::invalid_argument("Matrix Inverse Error: Matrix is singular.");
+    }
+
+    // ---------------------------------------------------------
+    // 4. Final Output Reconstruction (Widen back to 64-bit)
+    // ---------------------------------------------------------
     vector<vector<long long>> I_out(n, vector<long long>(n));
     for (int i = 0; i < n; ++i) {
-        copy(flat_I.begin() + i * n, flat_I.begin() + (i + 1) * n, I_out[i].begin());
+        const unsigned int* src = h_I + i * n;
+        long long* dst = I_out[i].data();
+        for (int j = 0; j < n; ++j) {
+            dst[j] = (long long)src[j];
+        }
     }
 
     return I_out;
@@ -1216,13 +1691,13 @@ inline vector<vector<long long>> matrix_inverse(const vector<vector<long long>>&
                     long long val = A[j * n + p];
                     if (val == 0) continue; // Skip if already zero (saves math operations)
 
-                    long long mul = (MOD - val) * inv_pivot % MOD;
+                    long long mul = fast_mod((MOD - val) * inv_pivot);
 
                     for (size_t k = p; k < n; ++k)
-                        A[j * n + k] = (A[j * n + k] + A[p * n + k] * mul) % MOD;
+                        A[j * n + k] = fast_mod(A[j * n + k] + A[p * n + k] * mul);
 
                     for (size_t k = 0; k < n; ++k)
-                        I[j * n + k] = (I[j * n + k] + I[p * n + k] * mul) % MOD;
+                        I[j * n + k] = fast_mod(I[j * n + k] + I[p * n + k] * mul);
                 }
             });
     }
@@ -1246,76 +1721,154 @@ inline long long matrix_determinant_gpu(const vector<vector<long long>>& A_2D) {
         throw std::invalid_argument("Matrix determinant Error: Matrix is not square");
     }
 
-    int n = A_2D.size();
-    vector<long long> flat_A(n * n);
-    for (int i = 0; i < n; ++i) {
-        copy(A_2D[i].begin(), A_2D[i].end(), flat_A.begin() + i * n);
+    int n = (int)A_2D.size();
+
+    // ---------------------------------------------------------
+    // 1. Thread-Local Stream & Pinned Memory Caching
+    // ---------------------------------------------------------
+    thread_local cudaStream_t stream = nullptr;
+    if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        stream = nullptr;
     }
 
-    // 1. Create a dedicated Stream for this thread
-    cudaStream_t stream;
-    cudaStreamCreate(&stream);
+    size_t elems = (size_t)n * n;
+    size_t bytesA = elems * sizeof(unsigned int);
 
-    long long* d_A, * d_mults, * d_pivot_val, * d_det;
-    int* d_pivot_row, * d_info;
+    // Persistently cached pinned memory
+    thread_local unsigned int* h_A = nullptr;
+    thread_local size_t capA = 0;
+    thread_local unsigned int* h_det = nullptr; // Used for both init and retrieval
 
-    // 2. Async Device Allocations (Non-blocking)
-    cudaMallocAsync(&d_A, n * n * sizeof(long long), stream);
-    cudaMallocAsync(&d_mults, n * sizeof(long long), stream);
-    cudaMallocAsync(&d_pivot_row, sizeof(int), stream);
-    cudaMallocAsync(&d_pivot_val, sizeof(long long), stream);
-
-    // Allocate state trackers on the device
-    cudaMallocAsync(&d_det, sizeof(long long), stream);
-    cudaMallocAsync(&d_info, sizeof(int), stream);
-
-    // Initialize state trackers
-    long long h_det_init = 1;
-    cudaMemcpyAsync(d_det, &h_det_init, sizeof(long long), cudaMemcpyHostToDevice, stream);
-    cudaMemsetAsync(d_info, 0, sizeof(int), stream);
-
-    // 3. Async Copy to Device
-    cudaMemcpyAsync(d_A, flat_A.data(), n * n * sizeof(long long), cudaMemcpyHostToDevice, stream);
-
-    int t1D = 256, b1D = (n + t1D - 1) / t1D;
-    dim3 t2D(16, 16), b2D((n + 15) / 16, (n + 15) / 16);
-
-    // 4. QUEUE ALL KERNELS ASYNCHRONOUSLY
-    for (int p = 0; p < n; ++p) {
-        // Find the pivot and write it to device pointers
-        findPivotKernel << <1, 256, 0, stream >> > (d_A, n, n, p, nullptr, p, d_pivot_row, d_pivot_val, d_info);
-
-        // Update determinant and singularity flag instantly on the GPU
-        updateDetInfoKernel << <1, 1, 0, stream >> > (d_pivot_row, d_pivot_val, p, n, d_det, d_info, MOD);
-
-        // Swap rows if needed (Short-circuits if d_info == 1 or d_pivot_row == m)
-        swapRowsKernel<false> << <b1D, t1D, 0, stream >> > (d_A, nullptr, n, n, 0, p, nullptr, d_pivot_row, d_info);
-
-        // CPU can still safely evaluate loop boundaries since 'p' and 'n' are strictly CPU constants
-        if (p == n - 1) break;
-
-        // Normalize and eliminate
-        // [FIX]: Added d_pivot_val before d_info to match the updated kernel signature!
-        normalizePivotRowKernel<false> << <b1D, t1D, 0, stream >> > (d_A, nullptr, n, n, 0, p, nullptr, p, d_pivot_row, MOD, d_pivot_val, d_info);
-
-        computeMultipliersKernel << <b1D, t1D, 0, stream >> > (d_A, n, n, p, nullptr, p, d_pivot_row, MOD, d_mults, false, d_info);
-        eliminateRowsKernel<false> << <b2D, t2D, 0, stream >> > (d_A, nullptr, n, n, 0, p, nullptr, d_pivot_row, d_mults, MOD, d_info);
+    if (stream) {
+        if (elems > capA) {
+            if (h_A) cudaFreeHost(h_A);
+            capA = capA ? capA : 4096; while (capA < elems) capA <<= 1;
+            if (cudaMallocHost(&h_A, capA * sizeof(unsigned int)) != cudaSuccess) { h_A = nullptr; capA = 0; stream = nullptr; }
+        }
+        if (!h_det) {
+            if (cudaMallocHost(&h_det, sizeof(unsigned int)) != cudaSuccess) { h_det = nullptr; stream = nullptr; }
+        }
     }
 
-    // 5. One single synchronization point at the end
+    // Flatten directly into pinned memory, narrowing to 32-bit uint
+    if (h_A) {
+        for (int i = 0; i < n; ++i) {
+            const long long* src = A_2D[i].data();
+            unsigned int* dst = h_A + i * n;
+            for (int j = 0; j < n; ++j) dst[j] = (unsigned int)src[j];
+        }
+    }
+    else {
+        throw std::runtime_error("Matrix Determinant Error: Failed to allocate host pinned memory.");
+    }
+
+    // ---------------------------------------------------------
+    // 2. GPU Grid Settings
+    // ---------------------------------------------------------
+    int threads1D = 256;
+    int blocks1D = (n + threads1D - 1) / threads1D;
+    int blocksMult = (n + threads1D - 1) / threads1D; // m == n for determinant
+    dim3 threads2D(16, 16);
+    dim3 blocks2D((n + 15) / 16, (n + 15) / 16);
+
+    cudaError_t err = cudaErrorUnknown;
     long long final_det = 0;
-    cudaMemcpyAsync(&final_det, d_det, sizeof(long long), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
 
-    // 6. Async Device Cleanup
-    cudaFreeAsync(d_A, stream);
-    cudaFreeAsync(d_mults, stream);
-    cudaFreeAsync(d_pivot_row, stream);
-    cudaFreeAsync(d_pivot_val, stream);
-    cudaFreeAsync(d_det, stream);
-    cudaFreeAsync(d_info, stream);
+    // ---------------------------------------------------------
+    // 3. Fault-Tolerant Execution Loop
+    // ---------------------------------------------------------
+    for (int attempt = 1; attempt <= GPU_MAX_RETRIES && stream; ++attempt) {
+        err = cudaSuccess;
 
-    cudaStreamDestroy(stream);
+        unsigned int* d_A = nullptr, * d_mults = nullptr, * d_pivot_val = nullptr, * d_det = nullptr;
+        int* d_pivot_row = nullptr, * d_info = nullptr;
+
+        // Async Allocations
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_A, bytesA, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_mults, n * sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_row, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_val, sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_det, sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_info, sizeof(int), stream);
+
+        // State Initialization
+        if (err == cudaSuccess) {
+            *h_det = 1u; // Reset pinned memory to 1 before every attempt
+            err = cudaMemcpyAsync(d_det, h_det, sizeof(unsigned int), cudaMemcpyHostToDevice, stream);
+            if (err == cudaSuccess) err = cudaMemsetAsync(d_info, 0, sizeof(int), stream);
+            if (err == cudaSuccess) err = cudaMemcpyAsync(d_A, h_A, bytesA, cudaMemcpyHostToDevice, stream);
+        }
+
+        // ENTIRE LOOP QUEUED ASYNCHRONOUSLY
+        if (err == cudaSuccess) {
+            for (int p = 0; p < n; ++p) {
+                findPivotKernel << <1, 256, 0, stream >> > (
+                    d_A, n, n, p, nullptr, p, d_pivot_row, d_pivot_val, d_info);
+
+                updateDetInfoKernel << <1, 1, 0, stream >> > (
+                    d_pivot_row, d_pivot_val, p, n, d_det, d_info,
+                    (unsigned long long)MOD, MOD_magic);
+
+                swapRowsKernel<false> << <blocks1D, threads1D, 0, stream >> > (
+                    d_A, nullptr, n, n, 0, p, nullptr, d_pivot_row, d_info);
+
+                // Safe to break loop bounds using host CPU variable `p`
+                if (p == n - 1) break;
+
+                normalizePivotRowKernel<false> << <blocks1D, threads1D, 0, stream >> > (
+                    d_A, nullptr, n, n, 0, p, nullptr, p, d_pivot_row,
+                    (unsigned long long)MOD, MOD_magic, d_pivot_val, d_info);
+
+                computeMultipliersKernel << <blocksMult, threads1D, 0, stream >> > (
+                    d_A, n, n, p, nullptr, p, d_pivot_row,
+                    (unsigned long long)MOD, d_mults, false, d_info);
+
+                eliminateRowsKernel<false> << <blocks2D, threads2D, 0, stream >> > (
+                    d_A, nullptr, n, n, 0, p, nullptr, d_pivot_row, d_mults,
+                    (unsigned long long)MOD, MOD_magic, d_info);
+            }
+            err = cudaGetLastError();
+        }
+
+        // Retrieve answer asynchronously into the exact same pinned memory variable
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(h_det, d_det, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream);
+        }
+
+        // Clean up device memory asynchronously BEFORE synchronizing
+        if (d_A) cudaFreeAsync(d_A, stream);
+        if (d_mults) cudaFreeAsync(d_mults, stream);
+        if (d_pivot_row) cudaFreeAsync(d_pivot_row, stream);
+        if (d_pivot_val) cudaFreeAsync(d_pivot_val, stream);
+        if (d_det) cudaFreeAsync(d_det, stream);
+        if (d_info) cudaFreeAsync(d_info, stream);
+
+        // ONE SINGLE SYNCHRONIZATION POINT
+        cudaError_t syncErr = cudaStreamSynchronize(stream);
+        if (err == cudaSuccess) err = syncErr;
+
+        if (err == cudaSuccess) {
+            final_det = (long long)(*h_det); // Safely widen to 64-bit return type
+            break;
+        }
+
+        // ---------------------------------------------------------
+        // Recovery Protocol
+        // ---------------------------------------------------------
+        fprintf(stderr, "[GPU] matrix_determinant attempt %d/%d failed: %s.\n",
+            attempt, GPU_MAX_RETRIES, cudaGetErrorString(err));
+
+        cudaStreamDestroy(stream);
+        stream = nullptr;
+        cudaGetLastError(); // Clear sticky state
+        if (attempt < GPU_MAX_RETRIES && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            stream = nullptr;
+        }
+    }
+
+    if (err != cudaSuccess) {
+        throw std::runtime_error("Matrix Determinant Error: GPU Execution Failed.");
+    }
 
     return final_det;
 }
@@ -1335,7 +1888,7 @@ inline long long matrix_determinant(const vector<vector<long long>>& A_2D) {
             for (size_t j = p + 1; j < n; ++j) {
                 if (A[j * n + p] != 0) {
                     swap_ranges(A.begin() + j * n, A.begin() + (j + 1) * n, A.begin() + p * n);
-                    det = MOD - det;
+                    det = fast_mod(MOD - det);
                     found = true;
                     break;
                 }
@@ -1343,7 +1896,7 @@ inline long long matrix_determinant(const vector<vector<long long>>& A_2D) {
             if (!found) return 0;
         }
 
-        det = (det * A[p * n + p]) % MOD;
+        det = fast_mod(det * A[p * n + p]);
         if (p == n - 1) break;
 
         long long inv_pivot = inverse(A[p * n + p]);
@@ -1352,9 +1905,9 @@ inline long long matrix_determinant(const vector<vector<long long>>& A_2D) {
                 for (size_t j = r.begin(); j != r.end(); ++j) {
                     long long factor = A[j * n + p];
                     if (factor == 0) continue; // Skip already zeroed rows
-                    long long mul = (MOD - factor) * inv_pivot % MOD;
+                    long long mul = fast_mod((MOD - factor) * inv_pivot);
                     for (size_t k = p + 1; k < n; ++k)
-                        A[j * n + k] = (A[j * n + k] + A[p * n + k] * mul) % MOD;
+                        A[j * n + k] = fast_mod(A[j * n + k] + A[p * n + k] * mul);
                 }
             });
     }
@@ -1362,80 +1915,157 @@ inline long long matrix_determinant(const vector<vector<long long>>& A_2D) {
 }
 inline vector<vector<long long>> Null_Space_gpu(const vector<vector<long long>>& A_2D, bool Orth) {
     if (A_2D.empty() || A_2D[0].empty()) return {};
-
-    int m = A_2D.size(), n = A_2D[0].size();
-    vector<long long> flat_A(m * n);
-    for (int i = 0; i < m; ++i) copy(A_2D[i].begin(), A_2D[i].end(), flat_A.begin() + i * n);
+    int m = (int)A_2D.size();
+    int n = (int)A_2D[0].size();
 
     // ---------------------------------------------------------
-    // PHASE 1: GPU RREF (100% Asynchronous Pipeline)
+    // 1. Thread-Local Stream & Pinned Memory Caching
     // ---------------------------------------------------------
-    cudaStream_t stream;
-    cudaStreamCreate(&stream);
-
-    long long* d_A, * d_mults, * d_pivot_val;
-    int* d_pivot_row, * d_dynamic_row, * d_piv_array;
-
-    // Use standard stack/heap allocations instead of slow cudaMallocHost
-    int h_rank = 0;
-    vector<int> h_piv_array(n, 0);
-
-    // Async Device Allocations
-    cudaMallocAsync(&d_A, m * n * sizeof(long long), stream);
-    cudaMallocAsync(&d_mults, m * sizeof(long long), stream);
-    cudaMallocAsync(&d_pivot_row, sizeof(int), stream);
-    cudaMallocAsync(&d_dynamic_row, sizeof(int), stream);
-    cudaMallocAsync(&d_piv_array, n * sizeof(int), stream);
-    cudaMallocAsync(&d_pivot_val, sizeof(long long), stream); // [FIX]: Isolate pivot value
-
-    // Initial copies and setups
-    cudaMemcpyAsync(d_A, flat_A.data(), m * n * sizeof(long long), cudaMemcpyHostToDevice, stream);
-    cudaMemsetAsync(d_dynamic_row, 0, sizeof(int), stream);
-
-    int threads = 256;
-    dim3 threads2D(16, 16), blocks2D((n + 15) / 16, (m + 15) / 16);
-    dim3 blocks1D_cols((n + threads - 1) / threads);
-    dim3 blocks1D_rows((m + threads - 1) / threads);
-
-    // Enqueue kernels asynchronously
-    for (int col = 0; col < n; ++col) {
-        // [FIX]: Prevent "Phantom Pivots" by resetting to -1 before searching
-        cudaMemsetAsync(d_pivot_row, -1, sizeof(int), stream);
-
-        // [FIX]: Pass d_pivot_val to store the original pivot value safely
-        findPivotKernel << <1, 256, 0, stream >> > (d_A, m, n, 0, d_dynamic_row, col, d_pivot_row, d_pivot_val, nullptr);
-
-        swapRowsKernel<false> << <blocks1D_cols, threads, 0, stream >> > (d_A, nullptr, m, n, 0, 0, d_dynamic_row, d_pivot_row, nullptr);
-
-        // [FIX]: Pass d_pivot_val so all blocks read the original uncorrupted value
-        normalizePivotRowKernel<false> << <blocks1D_cols, threads, 0, stream >> > (d_A, nullptr, m, n, 0, 0, d_dynamic_row, col, d_pivot_row, MOD, d_pivot_val, nullptr);
-
-        computeMultipliersKernel << <blocks1D_rows, threads, 0, stream >> > (d_A, m, n, 0, d_dynamic_row, col, d_pivot_row, MOD, d_mults, true, nullptr);
-
-        eliminateRowsKernel<false> << <blocks2D, threads2D, 0, stream >> > (d_A, nullptr, m, n, 0, 0, d_dynamic_row, d_pivot_row, d_mults, MOD, nullptr);
-
-        updateRankStateKernel << <1, 1, 0, stream >> > (d_pivot_row, m, col, d_dynamic_row, d_piv_array);
+    thread_local cudaStream_t stream = nullptr;
+    if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        stream = nullptr;
     }
 
-    // Copy back to standard host memory and synchronize
-    cudaMemcpyAsync(flat_A.data(), d_A, m * n * sizeof(long long), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(&h_rank, d_dynamic_row, sizeof(int), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(h_piv_array.data(), d_piv_array, n * sizeof(int), cudaMemcpyDeviceToHost, stream);
-    cudaStreamSynchronize(stream);
+    size_t elems = (size_t)m * n;
+    size_t bytesA = elems * sizeof(unsigned int);
 
-    // Cleanup Async
-    cudaFreeAsync(d_A, stream);
-    cudaFreeAsync(d_mults, stream);
-    cudaFreeAsync(d_pivot_row, stream);
-    cudaFreeAsync(d_dynamic_row, stream);
-    cudaFreeAsync(d_piv_array, stream);
-    cudaFreeAsync(d_pivot_val, stream); // [FIX]: Clean up new allocation
-    cudaStreamDestroy(stream);
+    // Persistently cached pinned memory for the matrix, rank, and pivot array
+    thread_local unsigned int* h_A = nullptr;
+    thread_local size_t capA = 0;
+
+    thread_local int* h_piv_array = nullptr;
+    thread_local size_t capPiv = 0;
+
+    thread_local int* h_rank = nullptr;
+
+    if (stream) {
+        if (elems > capA) {
+            if (h_A) cudaFreeHost(h_A);
+            capA = capA ? capA : 4096; while (capA < elems) capA <<= 1;
+            if (cudaMallocHost(&h_A, capA * sizeof(unsigned int)) != cudaSuccess) { h_A = nullptr; capA = 0; stream = nullptr; }
+        }
+        if (n > capPiv) {
+            if (h_piv_array) cudaFreeHost(h_piv_array);
+            capPiv = capPiv ? capPiv : 4096; while (capPiv < (size_t)n) capPiv <<= 1;
+            if (cudaMallocHost(&h_piv_array, capPiv * sizeof(int)) != cudaSuccess) { h_piv_array = nullptr; capPiv = 0; stream = nullptr; }
+        }
+        if (!h_rank) {
+            if (cudaMallocHost(&h_rank, sizeof(int)) != cudaSuccess) { h_rank = nullptr; stream = nullptr; }
+        }
+    }
+
+    // Fast flattening directly into 32-bit pinned memory
+    if (h_A && h_piv_array && h_rank) {
+        for (int i = 0; i < m; ++i) {
+            const long long* src = A_2D[i].data();
+            unsigned int* dst = h_A + i * n;
+            for (int j = 0; j < n; ++j) dst[j] = (unsigned int)src[j];
+        }
+    }
+    else {
+        throw std::runtime_error("Null Space Error: Failed to allocate host pinned memory.");
+    }
 
     // ---------------------------------------------------------
-    // PHASE 2: CPU Null Space Extraction & Orthogonalization
+    // 2. GPU Grid Settings
     // ---------------------------------------------------------
-    int rank = h_rank;
+    int threads1D = 256;
+    int blocks1D_cols = (n + threads1D - 1) / threads1D;
+    int blocks1D_rows = (m + threads1D - 1) / threads1D;
+    dim3 threads2D(16, 16);
+    dim3 blocks2D((n + 15) / 16, (m + 15) / 16);
+
+    cudaError_t err = cudaErrorUnknown;
+
+    // ---------------------------------------------------------
+    // 3. Fault-Tolerant Execution Loop (Phase 1: GPU RREF)
+    // ---------------------------------------------------------
+    for (int attempt = 1; attempt <= GPU_MAX_RETRIES && stream; ++attempt) {
+        err = cudaSuccess;
+
+        unsigned int* d_A = nullptr, * d_mults = nullptr, * d_pivot_val = nullptr;
+        int* d_pivot_row = nullptr, * d_dynamic_row = nullptr, * d_piv_array = nullptr;
+
+        // Async Allocations
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_A, bytesA, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_mults, m * sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_row, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_dynamic_row, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_piv_array, n * sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_val, sizeof(unsigned int), stream);
+
+        // State Initialization
+        if (err == cudaSuccess) err = cudaMemcpyAsync(d_A, h_A, bytesA, cudaMemcpyHostToDevice, stream);
+        if (err == cudaSuccess) err = cudaMemsetAsync(d_dynamic_row, 0, sizeof(int), stream);
+
+        // ENTIRE LOOP QUEUED ASYNCHRONOUSLY
+        if (err == cudaSuccess) {
+            for (int col = 0; col < n; ++col) {
+                findPivotKernel << <1, 256, 0, stream >> > (
+                    d_A, m, n, 0, d_dynamic_row, col, d_pivot_row, d_pivot_val, nullptr);
+
+                swapRowsKernel<false> << <blocks1D_cols, threads1D, 0, stream >> > (
+                    d_A, nullptr, m, n, 0, 0, d_dynamic_row, d_pivot_row, nullptr);
+
+                normalizePivotRowKernel<false> << <blocks1D_cols, threads1D, 0, stream >> > (
+                    d_A, nullptr, m, n, 0, 0, d_dynamic_row, col, d_pivot_row,
+                    (unsigned long long)MOD, MOD_magic, d_pivot_val, nullptr);
+
+                // 'true' turns on Gauss-Jordan Elimination (up AND down)
+                computeMultipliersKernel << <blocks1D_rows, threads1D, 0, stream >> > (
+                    d_A, m, n, 0, d_dynamic_row, col, d_pivot_row,
+                    (unsigned long long)MOD, d_mults, true, nullptr);
+
+                eliminateRowsKernel<false> << <blocks2D, threads2D, 0, stream >> > (
+                    d_A, nullptr, m, n, 0, 0, d_dynamic_row, d_pivot_row, d_mults,
+                    (unsigned long long)MOD, MOD_magic, nullptr);
+
+                updateRankStateKernel << <1, 1, 0, stream >> > (
+                    d_pivot_row, m, col, d_dynamic_row, d_piv_array);
+            }
+            err = cudaGetLastError();
+        }
+
+        // Retrieve arrays asynchronously into cached pinned memory
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(h_A, d_A, bytesA, cudaMemcpyDeviceToHost, stream);
+            err = cudaMemcpyAsync(h_rank, d_dynamic_row, sizeof(int), cudaMemcpyDeviceToHost, stream);
+            err = cudaMemcpyAsync(h_piv_array, d_piv_array, n * sizeof(int), cudaMemcpyDeviceToHost, stream);
+        }
+
+        // Pipelined memory cleanup
+        if (d_A) cudaFreeAsync(d_A, stream);
+        if (d_mults) cudaFreeAsync(d_mults, stream);
+        if (d_pivot_row) cudaFreeAsync(d_pivot_row, stream);
+        if (d_dynamic_row) cudaFreeAsync(d_dynamic_row, stream);
+        if (d_piv_array) cudaFreeAsync(d_piv_array, stream);
+        if (d_pivot_val) cudaFreeAsync(d_pivot_val, stream);
+
+        // ONE SINGLE SYNCHRONIZATION POINT
+        cudaError_t syncErr = cudaStreamSynchronize(stream);
+        if (err == cudaSuccess) err = syncErr;
+
+        if (err == cudaSuccess) break;
+
+        fprintf(stderr, "[GPU] Null_Space attempt %d/%d failed: %s.\n",
+            attempt, GPU_MAX_RETRIES, cudaGetErrorString(err));
+
+        cudaStreamDestroy(stream);
+        stream = nullptr;
+        cudaGetLastError();
+        if (attempt < GPU_MAX_RETRIES && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            stream = nullptr;
+        }
+    }
+
+    if (err != cudaSuccess) {
+        throw std::runtime_error("Null Space Error: GPU Execution Failed.");
+    }
+
+    // ---------------------------------------------------------
+    // 4. PHASE 2: CPU Null Space Extraction & Orthogonalization
+    // ---------------------------------------------------------
+    int rank = *h_rank;
     if (rank == n) return {};
 
     int null_dim = n - rank;
@@ -1446,8 +2076,11 @@ inline vector<vector<long long>> Null_Space_gpu(const vector<vector<long long>>&
     for (int col = 0, free_idx = 0; col < n; ++col) {
         if (!is_pivot[col]) {
             NS[free_idx][col] = 1;
-            for (int i = 0; i < rank; ++i)
-                NS[free_idx][h_piv_array[i]] = (MOD - flat_A[i * n + col]) % MOD;
+            for (int i = 0; i < rank; ++i) {
+                // Optimization: Directly extract from pinned 32-bit host array
+                unsigned int val = h_A[i * n + col];
+                NS[free_idx][h_piv_array[i]] = (val == 0) ? 0 : fast_mod(MOD - val);
+            }
             free_idx++;
         }
     }
@@ -1456,7 +2089,6 @@ inline vector<vector<long long>> Null_Space_gpu(const vector<vector<long long>>&
         vector<long long> DP(null_dim, 0);
         for (int i = 0; i < null_dim; ++i) {
             for (int j = 0; j < i; ++j) {
-                // OPTIMIZATION: Conditional modulo avoids __int128 and defers expensive % ops
                 unsigned long long dot_accum = 0;
                 for (int k = 0; k < n; ++k) {
                     dot_accum += (unsigned long long)NS[i][k] * NS[j][k];
@@ -1464,6 +2096,7 @@ inline vector<vector<long long>> Null_Space_gpu(const vector<vector<long long>>&
                 }
                 long long dot = (long long)(dot_accum % MOD);
 
+                // Assuming `inverse(DP[j])` exists in your CPU codebase
                 long long c = (dot * inverse(DP[j])) % MOD;
                 for (int k = 0; k < n; ++k) {
                     NS[i][k] = (NS[i][k] - ((c * NS[j][k]) % MOD) + MOD) % MOD;
@@ -1482,7 +2115,7 @@ inline vector<vector<long long>> Null_Space_gpu(const vector<vector<long long>>&
         }
     }
 
-    // OPTIMIZATION: Swap loop dimensions for better cache locality (Write linearly into NS_col[j])
+    // Fast transposed write
     vector<vector<long long>> NS_col(n, vector<long long>(null_dim));
     tbb::parallel_for(tbb::blocked_range<int>(0, n), [&](const tbb::blocked_range<int>& r) {
         for (int j = r.begin(); j != r.end(); ++j) {
@@ -1514,7 +2147,7 @@ inline vector<vector<long long>> Null_Space(const vector<vector<long long>>& A_2
         piv.push_back(col);
         long long inv = inverse(A[row * n + col]);
         for (int k = col; k < n; ++k)
-            A[row * n + k] = (A[row * n + k] * inv) % MOD;
+            A[row * n + k] = fast_mod(A[row * n + k] * inv);
 
         tbb::parallel_for(tbb::blocked_range<int>(row + 1, m),
             [&](const tbb::blocked_range<int>& r) {
@@ -1522,7 +2155,7 @@ inline vector<vector<long long>> Null_Space(const vector<vector<long long>>& A_2
                     long long factor = A[j * n + col];
                     if (factor == 0) continue;
                     for (int k = col; k < n; ++k) {
-                        long long sub = (A[row * n + k] * factor) % MOD;
+                        long long sub = fast_mod(A[row * n + k] * factor);
                         A[j * n + k] -= sub;
                         if (A[j * n + k] < 0)   A[j * n + k] += MOD;
                     }
@@ -1542,7 +2175,7 @@ inline vector<vector<long long>> Null_Space(const vector<vector<long long>>& A_2
                     long long factor = A[j * n + p_col];
                     if (factor == 0) continue;
                     for (int k = p_col; k < n; ++k) {
-                        long long sub = (A[i * n + k] * factor) % MOD;
+                        long long sub = fast_mod(A[i * n + k] * factor);
                         A[j * n + k] -= sub;
                         if (A[j * n + k] < 0)   A[j * n + k] += MOD;
                     }
@@ -1561,7 +2194,7 @@ inline vector<vector<long long>> Null_Space(const vector<vector<long long>>& A_2
         if (!is_pivot[col]) {
             NS[free_idx][col] = 1; // The identity portion
             for (int i = 0; i < rank; ++i)
-                NS[free_idx][piv[i]] = (MOD - A[i * n + col]) % MOD;
+                NS[free_idx][piv[i]] = fast_mod(MOD - A[i * n + col]);
             free_idx++;
         }
     }
@@ -1572,19 +2205,19 @@ inline vector<vector<long long>> Null_Space(const vector<vector<long long>>& A_2
             for (int j = 0; j < i; ++j) {
                 long long dot = 0;
                 for (int k = 0; k < n; ++k)
-                    dot = (dot + NS[i][k] * NS[j][k]) % MOD;
+                    dot = fast_mod(dot + NS[i][k] * NS[j][k]);
 
-                long long c = (dot * inverse(DP[j])) % MOD;
+                long long c = fast_mod(dot * inverse(DP[j]));
 
                 for (int k = 0; k < n; ++k) {
-                    long long sub = (c * NS[j][k]) % MOD;
+                    long long sub = fast_mod(c * NS[j][k]);
                     NS[i][k] -= sub;
                     if (NS[i][k] < 0)   NS[i][k] += MOD;
                 }
             }
             long long norm_sq = 0;
             for (int k = 0; k < n; ++k)
-                norm_sq = (norm_sq + NS[i][k] * NS[i][k]) % MOD;
+                norm_sq = fast_mod(norm_sq + NS[i][k] * NS[i][k]);
             DP[i] = norm_sq;
             if (DP[i] == 0) {
                 throw std::invalid_argument("NullSpace's G-S Process Error: Isotropic vector encountered (v*v = 0 mod P)");
@@ -1628,7 +2261,7 @@ inline vector<long long> Ax_b(const vector<vector<long long>>& A_2D, const vecto
         piv.push_back(col);
         long long inv = inverse(R[row * cols + col]);
         for (int k = col; k < cols; ++k)
-            R[row * cols + k] = (R[row * cols + k] * inv) % MOD;
+            R[row * cols + k] = fast_mod(R[row * cols + k] * inv);
 
         tbb::parallel_for(tbb::blocked_range<int>(row + 1, m),
             [&](const tbb::blocked_range<int>& r) {
@@ -1636,7 +2269,7 @@ inline vector<long long> Ax_b(const vector<vector<long long>>& A_2D, const vecto
                     long long factor = R[j * cols + col];
                     if (factor == 0) continue;
                     for (int k = col; k < cols; ++k) {
-                        long long sub = (R[row * cols + k] * factor) % MOD;
+                        long long sub = fast_mod(R[row * cols + k] * factor);
                         R[j * cols + k] -= sub;
                         if (R[j * cols + k] < 0) R[j * cols + k] += MOD;
                     }
@@ -1661,10 +2294,10 @@ inline vector<long long> Ax_b(const vector<vector<long long>>& A_2D, const vecto
                     long long factor = R[j * cols + p_col];
                     if (factor == 0) continue;
 
-                    // We only need to eliminate the specific column 'p_col' and update 'b'
-                    R[j * cols + p_col] -= (R[i * cols + p_col] * factor) % MOD;
+                    // We only need to eliminate the specific column 'p_col' and update 'b' 
+                    R[j * cols + p_col] -= fast_mod(R[i * cols + p_col] * factor);
                     if (R[j * cols + p_col] < 0) R[j * cols + p_col] += MOD;
-                    R[j * cols + n] -= (R[i * cols + n] * factor) % MOD;
+                    R[j * cols + n] -= fast_mod(R[i * cols + n] * factor);
                     if (R[j * cols + n] < 0) R[j * cols + n] += MOD;
                 }
             });
@@ -1700,7 +2333,7 @@ inline bool is_in(const vector<vector<long long>>& A_2D, const vector<long long>
 
         long long inv = inverse(R[row * cols + col]);
         for (int k = col; k < cols; ++k)
-            R[row * cols + k] = (R[row * cols + k] * inv) % MOD;
+            R[row * cols + k] = fast_mod(R[row * cols + k] * inv);
 
         tbb::parallel_for(tbb::blocked_range<int>(row + 1, m),
             [&](const tbb::blocked_range<int>& r) {
@@ -1708,7 +2341,7 @@ inline bool is_in(const vector<vector<long long>>& A_2D, const vector<long long>
                     long long factor = R[j * cols + col];
                     if (factor == 0) continue;
                     for (int k = col; k < cols; ++k) {
-                        long long sub = (R[row * cols + k] * factor) % MOD;
+                        long long sub = fast_mod(R[row * cols + k] * factor);
                         R[j * cols + k] -= sub;
                         if (R[j * cols + k] < 0) R[j * cols + k] += MOD;
                     }
@@ -1725,20 +2358,30 @@ inline bool is_in(const vector<vector<long long>>& A_2D, const vector<long long>
 inline void matrix_diagonalize_2x2(const vector<vector<long long>>& A, vector<vector<long long>>& S, vector<vector<long long>>& D) {
     S = { {0, 0}, {0, 0} };
     D = { {0, 0}, {0, 0} };
+
     long long a = A[0][0], b = A[0][1];
     long long c = A[1][0], d = A[1][1];
+
     long long tr = a + d;
     if (tr >= MOD) tr -= MOD;
 
     long long inv2 = inverse(2);
-    long long fr = (tr * inv2) % MOD;
-    long long det = (a * d - b * c) % MOD;
-    if (det < 0) det += MOD; // Handle negative modulo in C++
+    long long fr = fast_mod(tr * inv2);
 
-    long long inroot = (fr * fr - det) % MOD;
+    // FIX 1: Safely compute ad and bc separately to avoid negative inputs to fast_mod
+    long long ad = fast_mod(a * d);
+    long long bc = fast_mod(b * c);
+    long long det = ad - bc;
+    if (det < 0) det += MOD;
+
+    // FIX 2: Safely compute fr^2 separately before subtracting
+    long long fr2 = fast_mod(fr * fr);
+    long long inroot = fr2 - det;
     if (inroot < 0) inroot += MOD;
-    if (!inroot)
+
+    if (!inroot) {
         D[0][0] = D[1][1] = fr;
+    }
     else {
         long long k = seeds[inroot];
         if (k & 1) {        // If the exponent is odd, the square root DOES NOT EXIST in F_p.
@@ -1797,154 +2440,151 @@ inline void matrix_diagonalize_3x3(const vector<vector<long long>>& A, vector<ve
     S.assign(3, vector<long long>(3, 0));
     D.assign(3, vector<long long>(3, 0));
 
-    // Fast mapping for matrix components
+    // --- High-Speed Modulo Arithmetic Helpers ---
+    auto add = [](long long a, long long b) {
+        long long res = a + b;
+        return res >= MOD ? res - MOD : res;
+        };
+    auto sub = [](long long a, long long b) {
+        long long res = a - b;
+        return res < 0 ? res + MOD : res;
+        };
+    auto mul = [&](long long a, long long b) {
+        return fast_mod(a * b);
+        };
+
     long long A00 = A[0][0], A01 = A[0][1], A02 = A[0][2];
     long long A10 = A[1][0], A11 = A[1][1], A12 = A[1][2];
     long long A20 = A[2][0], A21 = A[2][1], A22 = A[2][2];
 
-    // 1. Trace (c2), Sum of Principal Minors (c1), and Determinant (c0)
-    long long c2 = (A00 + A11 + A22) % MOD;
+    long long c2 = add(add(A00, A11), A22);
+    long long m00 = sub(mul(A11, A22), mul(A12, A21));
+    long long m11 = sub(mul(A00, A22), mul(A02, A20));
+    long long m22 = sub(mul(A00, A11), mul(A01, A10));
+    long long c1 = add(add(m00, m11), m22);
 
-    long long m00 = (A11 * A22 - A12 * A21) % MOD;
-    long long m11 = (A00 * A22 - A02 * A20) % MOD;
-    long long m22 = (A00 * A11 - A01 * A10) % MOD;
-
-    long long c1 = (m00 + m11 + m22) % MOD;
-    if (c1 < 0) c1 += MOD;
-
-    // Sub-minors used for c0
-    long long c0 = (A00 * m00 - A01 * ((A10 * A22 - A12 * A20) % MOD) + A02 * ((A10 * A21 - A11 * A20) % MOD)) % MOD;
-    if (c0 < 0) c0 += MOD;
+    long long sub0 = sub(mul(A10, A22), mul(A12, A20));
+    long long sub1 = sub(mul(A10, A21), mul(A11, A20));
+    long long term0 = mul(A00, m00);
+    long long term1 = mul(A01, sub0);
+    long long term2 = mul(A02, sub1);
+    long long c0 = add(sub(term0, term1), term2);
 
     long long lambdas[3];
     long long inv2 = inverse(2);
 
-    // 2. Branch depending on whether primitive 3rd roots of unity exist in F_p
-    if ((MOD - 1) % 3 == 0) {
-        long long inv3 = inverse(3);
-        long long inv27 = inverse(27);
+    long long lambda1 = -1;
+    auto check_root = [&](long long r) {
+        long long r2 = mul(r, r);
+        long long r3 = mul(r2, r);
+        long long c2_r2 = mul(c2, r2);
+        long long c1_r = mul(c1, r);
+        return sub(add(r3, c1_r), add(c2_r2, c0)) == 0;
+        };
 
-        long long P = (c1 - c2 * c2 % MOD * inv3) % MOD;
-        if (P < 0) P += MOD;
-
-        long long c2_3 = c2 * c2 % MOD * c2 % MOD;
-        long long Q = (-c0 + c1 * c2 % MOD * inv3 - 2 * c2_3 % MOD * inv27) % MOD;
-        if (Q < 0) Q += MOD;
-
-        long long P3 = P * P % MOD * P % MOD;
-        long long Delta_quad = (Q * Q % MOD + 4 * P3 % MOD * inv27) % MOD;
-        if (Delta_quad < 0) Delta_quad += MOD;
-
-        long long S_res = Delta_quad != 0 ? power(primitive, seeds[Delta_quad] >> 1) : 0;
-
-        long long t1 = (MOD - Q + S_res) % MOD * inv2 % MOD;
-        long long t2 = (MOD * 2 - Q - S_res) % MOD * inv2 % MOD;
-
-        long long u = t1 != 0 ? power(primitive, seeds[t1] / 3) : 0;
-        long long v = 0;
-
-        if (P == 0) {
-            if (t2 != 0) v = power(primitive, seeds[t2] / 3);
-        }
-        else {
-            v = (MOD - P) * inv3 % MOD * inverse(u) % MOD;
-        }
-
-        long long omega = ones_roots[3][1];
-        long long omega2 = ones_roots[3][2];
-        long long shift = c2 * inv3 % MOD;
-
-        lambdas[0] = (u + v + shift) % MOD;
-        lambdas[1] = (u * omega % MOD + v * omega2 % MOD + shift) % MOD;
-        lambdas[2] = (u * omega2 % MOD + v * omega % MOD + shift) % MOD;
+    if (check_root(0)) {
+        lambda1 = 0;
     }
     else {
-        long long lambda1 = -1;
-        auto check_root = [&](long long r) {
-            long long r2 = r * r % MOD;
-            return (r2 * r - c2 * r2 + c1 * r - c0) % MOD == 0;
-            };
+        long long a = 1, half_p = (MOD - 1) >> 1;
+        while (true) {
+            long long res_u = 0, res_v = 0, res_w = 1;
+            long long base_u = 0, base_v = 1, base_w = a;
+            long long exp = half_p;
 
-        if (check_root(0)) {
-            lambda1 = 0;
-        }
-        else {
-            long long a = 1, half_p = (MOD - 1) >> 1;
-            while (true) {
-                long long res_u = 0, res_v = 0, res_w = 1;
-                long long base_u = 0, base_v = 1, base_w = a;
-                long long exp = half_p;
+            while (exp > 0) {
+                if (exp & 1) {
+                    long long C4 = mul(res_u, base_u);
+                    long long C3 = add(mul(res_u, base_v), mul(res_v, base_u));
+                    long long C2 = add(add(mul(res_u, base_w), mul(res_v, base_v)), mul(res_w, base_u));
+                    long long C1 = add(mul(res_v, base_w), mul(res_w, base_v));
+                    long long C0 = mul(res_w, base_w);
 
-                while (exp > 0) {
-                    if (exp & 1) {
-                        long long C4 = res_u * base_u % MOD;
-                        long long C3 = (res_u * base_v + res_v * base_u) % MOD;
-                        long long C2 = (res_u * base_w + res_v * base_v + res_w * base_u) % MOD;
-                        long long C1 = (res_v * base_w + res_w * base_v) % MOD;
-                        long long C0 = res_w * base_w % MOD;
+                    C3 = add(C3, mul(C4, c2));
+                    C2 = sub(C2, mul(C4, c1));
+                    C1 = add(C1, mul(C4, c0));
 
-                        C3 = (C3 + C4 * c2) % MOD; C2 = (C2 - C4 * c1) % MOD; C1 = (C1 + C4 * c0) % MOD;
-
-                        res_u = (C2 + C3 * c2) % MOD; if (res_u < 0) res_u += MOD;
-                        res_v = (C1 - C3 * c1) % MOD; if (res_v < 0) res_v += MOD;
-                        res_w = (C0 + C3 * c0) % MOD; if (res_w < 0) res_w += MOD;
-                    }
-                    long long C4 = base_u * base_u % MOD;
-                    long long C3 = 2 * base_u * base_v % MOD;
-                    long long C2 = (2 * base_u * base_w + base_v * base_v) % MOD;
-                    long long C1 = 2 * base_v * base_w % MOD;
-                    long long C0 = base_w * base_w % MOD;
-
-                    C3 = (C3 + C4 * c2) % MOD; C2 = (C2 - C4 * c1) % MOD; C1 = (C1 + C4 * c0) % MOD;
-
-                    base_u = (C2 + C3 * c2) % MOD; if (base_u < 0) base_u += MOD;
-                    base_v = (C1 - C3 * c1) % MOD; if (base_v < 0) base_v += MOD;
-                    base_w = (C0 + C3 * c0) % MOD; if (base_w < 0) base_w += MOD;
-                    exp >>= 1;
+                    res_u = add(C2, mul(C3, c2));
+                    res_v = sub(C1, mul(C3, c1));
+                    res_w = add(C0, mul(C3, c0));
                 }
+                long long C4 = mul(base_u, base_u);
+                long long uv = mul(base_u, base_v);
+                long long C3 = add(uv, uv);
 
-                res_w = (res_w + MOD - 1) % MOD;
-                if (res_u == 0 && res_v == 0) { a++; continue; }
+                long long uw = mul(base_u, base_w);
+                long long vv = mul(base_v, base_v);
+                long long C2 = add(add(uw, uw), vv);
 
-                if (res_u == 0) {
-                    long long cand = (MOD - res_w) * inverse(res_v) % MOD;
+                long long vw = mul(base_v, base_w);
+                long long C1 = add(vw, vw);
+                long long C0 = mul(base_w, base_w);
+
+                C3 = add(C3, mul(C4, c2));
+                C2 = sub(C2, mul(C4, c1));
+                C1 = add(C1, mul(C4, c0));
+
+                base_u = add(C2, mul(C3, c2));
+                base_v = sub(C1, mul(C3, c1));
+                base_w = add(C0, mul(C3, c0));
+
+                exp >>= 1;
+            }
+
+            res_w = sub(res_w, 1);
+            if (res_u == 0 && res_v == 0) { a++; continue; }
+
+            if (res_u == 0) {
+                long long cand = mul(sub(0, res_w), inverse(res_v));
+                if (check_root(cand)) { lambda1 = cand; break; }
+            }
+            else {
+                long long inv_u = inverse(res_u);
+                long long V = mul(res_v, inv_u);
+                long long W = mul(res_w, inv_u);
+
+                long long A_div = sub(sub(0, c2), V);
+                long long R1 = sub(c1, add(W, mul(A_div, V)));
+                long long R0 = sub(0, add(c0, mul(A_div, W)));
+
+                if (R1 == 0 && R0 == 0) {
+                    long long cand = add(V, c2);
                     if (check_root(cand)) { lambda1 = cand; break; }
                 }
-                else {
-                    long long inv_u = inverse(res_u);
-                    long long V = res_v * inv_u % MOD;
-                    long long W = res_w * inv_u % MOD;
-
-                    long long A_div = (MOD * 2 - c2 - V) % MOD;
-                    long long R1 = (c1 - W - A_div * V) % MOD; if (R1 < 0) R1 += MOD;
-                    long long R0 = (-c0 - A_div * W) % MOD;    if (R0 < 0) R0 += MOD;
-
-                    if (R1 == 0 && R0 == 0) {
-                        long long cand = (V + c2) % MOD;
-                        if (check_root(cand)) { lambda1 = cand; break; }
-                    }
-                    else if (R1 != 0) {
-                        long long cand = (MOD - R0) * inverse(R1) % MOD;
-                        if (check_root(cand)) { lambda1 = cand; break; }
-                    }
+                else if (R1 != 0) {
+                    long long cand = mul(sub(0, R0), inverse(R1));
+                    if (check_root(cand)) { lambda1 = cand; break; }
                 }
-                a++;
             }
+            a++;
         }
-
-        // Deflate
-        long long A_coef = (lambda1 - c2 + MOD) % MOD;
-        long long B_coef = (c1 + lambda1 * A_coef) % MOD; if (B_coef < 0) B_coef += MOD;
-
-        long long discriminant = (A_coef * A_coef - 4 * B_coef) % MOD;
-        if (discriminant < 0) discriminant += MOD;
-
-        long long sq = discriminant != 0 ? power(primitive, seeds[discriminant] >> 1) : 0;
-
-        lambdas[0] = lambda1;
-        lambdas[1] = (MOD - A_coef + sq) % MOD * inv2 % MOD;
-        lambdas[2] = (MOD - A_coef - sq + MOD) % MOD * inv2 % MOD;
     }
+
+    // 2. Deflate to Quadratic safely
+    long long A_coef = sub(lambda1, c2);
+    long long B_coef = add(c1, mul(lambda1, A_coef));
+
+    long long A2 = mul(A_coef, A_coef);
+    long long B2 = add(B_coef, B_coef);
+    long long B4 = add(B2, B2);
+    long long discriminant = sub(A2, B4);
+
+    long long sq;
+    if (discriminant == 0) {
+        sq = 0;
+    }
+    else {
+        long long k = seeds[discriminant];
+        if (k & 1) { // Guard against mathematical corruption from parent caller
+            throw std::invalid_argument("Matrix Diagonalize Error: 3x3 Discriminant is a non-residue.");
+        }
+        sq = power(primitive, k >> 1);
+    }
+    long long neg_A = sub(0, A_coef);
+
+    lambdas[0] = lambda1;
+    lambdas[1] = mul(add(neg_A, sq), inv2);
+    lambdas[2] = mul(sub(neg_A, sq), inv2);
 
     D[0][0] = lambdas[0]; D[1][1] = lambdas[1]; D[2][2] = lambdas[2];
 
@@ -1959,33 +2599,27 @@ inline void matrix_diagonalize_3x3(const vector<vector<long long>>& A, vector<ve
             if (lambdas[j] == lambda) { indices[m++] = j; used[j] = true; }
         }
 
-        // Direct variables (No 3x3 allocations per iteration)
-        long long M00 = A00 - lambda, M01 = A01, M02 = A02;
-        long long M10 = A10, M11 = A11 - lambda, M12 = A12;
-        long long M20 = A20, M21 = A21, M22 = A22 - lambda;
-        M00 = M00 < 0 ? M00 + MOD : M00;
-        M11 = M11 < 0 ? M11 + MOD : M11;
-        M22 = M22 < 0 ? M22 + MOD : M22;
+        long long M00 = sub(A00, lambda), M01 = A01, M02 = A02;
+        long long M10 = A10, M11 = sub(A11, lambda), M12 = A12;
+        long long M20 = A20, M21 = A21, M22 = sub(A22, lambda);
 
         if (m == 1) {
-            long long v0 = (M01 * M12 - M02 * M11) % MOD;
-            long long v1 = (M02 * M10 - M00 * M12) % MOD;
-            long long v2 = (M00 * M11 - M01 * M10) % MOD;
+            long long v0 = sub(mul(M01, M12), mul(M02, M11));
+            long long v1 = sub(mul(M02, M10), mul(M00, M12));
+            long long v2 = sub(mul(M00, M11), mul(M01, M10));
 
             if (v0 == 0 && v1 == 0 && v2 == 0) {
-                v0 = (M11 * M22 - M12 * M21) % MOD;
-                v1 = (M12 * M20 - M10 * M22) % MOD;
-                v2 = (M10 * M21 - M11 * M20) % MOD;
+                v0 = sub(mul(M11, M22), mul(M12, M21));
+                v1 = sub(mul(M12, M20), mul(M10, M22));
+                v2 = sub(mul(M10, M21), mul(M11, M20));
             }
             if (v0 == 0 && v1 == 0 && v2 == 0) {
-                v0 = (M01 * M22 - M02 * M21) % MOD;
-                v1 = (M02 * M20 - M00 * M22) % MOD;
-                v2 = (M00 * M21 - M01 * M20) % MOD;
+                v0 = sub(mul(M01, M22), mul(M02, M21));
+                v1 = sub(mul(M02, M20), mul(M00, M22));
+                v2 = sub(mul(M00, M21), mul(M01, M20));
             }
 
-            S[0][indices[0]] = v0 < 0 ? v0 + MOD : v0;
-            S[1][indices[0]] = v1 < 0 ? v1 + MOD : v1;
-            S[2][indices[0]] = v2 < 0 ? v2 + MOD : v2;
+            S[0][indices[0]] = v0; S[1][indices[0]] = v1; S[2][indices[0]] = v2;
         }
         else if (m == 2) {
             long long r0 = 0, r1 = 0, r2 = 0;
@@ -1994,12 +2628,12 @@ inline void matrix_diagonalize_3x3(const vector<vector<long long>>& A, vector<ve
             else { r0 = M20; r1 = M21; r2 = M22; }
 
             if (r0 != 0) {
-                S[0][indices[0]] = (MOD - r1) % MOD; S[1][indices[0]] = r0; S[2][indices[0]] = 0;
-                S[0][indices[1]] = (MOD - r2) % MOD; S[1][indices[1]] = 0;  S[2][indices[1]] = r0;
+                S[0][indices[0]] = sub(0, r1); S[1][indices[0]] = r0; S[2][indices[0]] = 0;
+                S[0][indices[1]] = sub(0, r2); S[1][indices[1]] = 0;  S[2][indices[1]] = r0;
             }
             else if (r1 != 0) {
                 S[0][indices[0]] = 1; S[1][indices[0]] = 0; S[2][indices[0]] = 0;
-                S[0][indices[1]] = 0; S[1][indices[1]] = (MOD - r2) % MOD; S[2][indices[1]] = r1;
+                S[0][indices[1]] = 0; S[1][indices[1]] = sub(0, r2); S[2][indices[1]] = r1;
             }
             else {
                 S[0][indices[0]] = 1; S[1][indices[0]] = 0; S[2][indices[0]] = 0;
@@ -2017,173 +2651,214 @@ inline void matrix_diagonalize_4x4(const vector<vector<long long>>& A, vector<ve
     S.assign(4, vector<long long>(4, 0));
     D.assign(4, vector<long long>(4, 0));
 
-    // Fast mapping for matrix components
+    // --- High-Speed Modulo Arithmetic Helpers ---
+    auto add = [](long long a, long long b) {
+        long long res = a + b;
+        return res >= MOD ? res - MOD : res;
+        };
+    auto sub = [](long long a, long long b) {
+        long long res = a - b;
+        return res < 0 ? res + MOD : res;
+        };
+    auto mul = [&](long long a, long long b) {
+        return fast_mod(a * b);
+        };
+
     long long A00 = A[0][0], A01 = A[0][1], A02 = A[0][2], A03 = A[0][3];
     long long A10 = A[1][0], A11 = A[1][1], A12 = A[1][2], A13 = A[1][3];
     long long A20 = A[2][0], A21 = A[2][1], A22 = A[2][2], A23 = A[2][3];
     long long A30 = A[3][0], A31 = A[3][1], A32 = A[3][2], A33 = A[3][3];
 
-    // Precompute constant inverses
     long long inv2 = inverse(2);
     long long inv3 = inverse(3);
     long long inv4 = inverse(4);
     long long inv8 = inverse(8);
-	long long inv16 = inverse(16);
+    long long inv16 = inverse(16);
     long long inv27 = inverse(27);
-    long long inv256 = inverse(256%MOD);
+    long long inv256 = inverse(256 % MOD);
 
-    // 1. Calculate Characteristic Polynomial Coefficients (x^4 + a*x^3 + b*x^2 + c*x + d = 0)
-    long long S1 = (A00 + A11 + A22 + A33) % MOD;
+    // 1. Calculate Characteristic Polynomial
+    long long S1 = fast_mod(A00 + A11 + A22 + A33);
 
     auto minor2 = [&](long long m11, long long m12, long long m21, long long m22) {
-        long long val = (m11 * m22 - m12 * m21) % MOD;
-        return val < 0 ? val + MOD : val;
+        return sub(mul(m11, m22), mul(m12, m21));
         };
-    long long S2 = (minor2(A00, A01, A10, A11) + minor2(A00, A02, A20, A22) + minor2(A00, A03, A30, A33) +
-        minor2(A11, A12, A21, A22) + minor2(A11, A13, A31, A33) + minor2(A22, A23, A32, A33)) % MOD;
+
+    long long S2 = fast_mod(minor2(A00, A01, A10, A11) + minor2(A00, A02, A20, A22) + minor2(A00, A03, A30, A33) +
+        minor2(A11, A12, A21, A22) + minor2(A11, A13, A31, A33) + minor2(A22, A23, A32, A33));
 
     auto minor3 = [&](long long m11, long long m12, long long m13,
         long long m21, long long m22, long long m23,
         long long m31, long long m32, long long m33) {
-            long long val = m11 * minor2(m22, m23, m32, m33) - m12 * minor2(m21, m23, m31, m33) + m13 * minor2(m21, m22, m31, m32);
-            val %= MOD;
-            return val < 0 ? val + MOD : val;
+            long long t1 = mul(m11, minor2(m22, m23, m32, m33));
+            long long t2 = mul(m12, minor2(m21, m23, m31, m33));
+            long long t3 = mul(m13, minor2(m21, m22, m31, m32));
+            return sub(add(t1, t3), t2);
         };
-    long long S3 = (minor3(A00, A01, A02, A10, A11, A12, A20, A21, A22) +
+
+    long long S3 = fast_mod(minor3(A00, A01, A02, A10, A11, A12, A20, A21, A22) +
         minor3(A00, A01, A03, A10, A11, A13, A30, A31, A33) +
         minor3(A00, A02, A03, A20, A22, A23, A30, A32, A33) +
-        minor3(A11, A12, A13, A21, A22, A23, A31, A32, A33)) % MOD;
+        minor3(A11, A12, A13, A21, A22, A23, A31, A32, A33));
 
-    long long S4 = (A00 * minor3(A11, A12, A13, A21, A22, A23, A31, A32, A33) -
-        A01 * minor3(A10, A12, A13, A20, A22, A23, A30, A32, A33) +
-        A02 * minor3(A10, A11, A13, A20, A21, A23, A30, A31, A33) -
-        A03 * minor3(A10, A11, A12, A20, A21, A22, A30, A31, A32)) % MOD;
-    if (S4 < 0) S4 += MOD;
+    long long S4_t1 = mul(A00, minor3(A11, A12, A13, A21, A22, A23, A31, A32, A33));
+    long long S4_t2 = mul(A01, minor3(A10, A12, A13, A20, A22, A23, A30, A32, A33));
+    long long S4_t3 = mul(A02, minor3(A10, A11, A13, A20, A21, A23, A30, A31, A33));
+    long long S4_t4 = mul(A03, minor3(A10, A11, A12, A20, A21, A22, A30, A31, A32));
+    long long S4 = sub(add(S4_t1, S4_t3), add(S4_t2, S4_t4));
 
-    long long a = MOD - S1;
+    long long a = sub(0, S1);
     long long b = S2;
-    long long c = MOD - S3;
+    long long c = sub(0, S3);
     long long d = S4;
 
-    // 2. Depress the Quartic (y^4 + p*y^2 + q*y + r = 0) where x = y - a/4
-    long long a2 = (a * a) % MOD;
-    long long a3 = (a2 * a) % MOD;
-    long long a4 = (a3 * a) % MOD;
+    // 2. Depress the Quartic
+    long long a2 = mul(a, a);
+    long long a3 = mul(a2, a);
+    long long a4 = mul(a3, a);
 
-    long long p = (b - 3 * a2 % MOD * inv8) % MOD;
-    if (p < 0) p += MOD;
+    long long a2_inv8 = mul(a2, inv8);
+    long long p = sub(b, add(add(a2_inv8, a2_inv8), a2_inv8));
+    long long q = add(sub(c, mul(mul(a, b), inv2)), mul(a3, inv8));
 
-    long long q = (c - a * b % MOD * inv2 % MOD + a3 * inv8) % MOD;
-    if (q < 0) q += MOD;
+    long long a4_inv256 = mul(a4, inv256);
+    long long a4_inv256_3 = add(add(a4_inv256, a4_inv256), a4_inv256);
+    long long r_val = sub(add(sub(d, mul(mul(a, c), inv4)), mul(mul(a2, b), inv16)), a4_inv256_3);
 
-    long long r_val = (d - a * c % MOD * inv4 % MOD + a2 * b % MOD * inv16 % MOD - 3 * a4 % MOD * inv256 % MOD) % MOD;
-    if (r_val < 0) r_val += MOD;
-
-    // 3. Resolvent Cubic (z^3 + Ac*z^2 + Bc*z + Cc = 0)
-    long long p2 = (p * p) % MOD;
-    long long q2 = (q * q) % MOD;
-
-    long long Ac = p;
-    long long Bc = (p2 * inv4 - r_val) % MOD;
-    if (Bc < 0) Bc += MOD;
-    long long Cc = (MOD - q2 * inv8 % MOD) % MOD;
-
-    // Depress the Cubic (t^3 + Pc*t + Qc = 0) where z = t - Ac/3
-    long long Pc = (Bc - Ac * Ac % MOD * inv3) % MOD;
-    if (Pc < 0) Pc += MOD;
-
-    long long Qc = (Cc + 2 * Ac * Ac % MOD * Ac % MOD * inv27 % MOD - Ac * Bc % MOD * inv3) % MOD;
-    if (Qc < 0) Qc += MOD;
-
-    // 4. Solve the Cubic in True O(1)
-    long long t = 0;
-    if (Pc == 0) { // t^3 = -Qc
-        long long K = MOD - Qc;
-        if (K != 0) {
-            long long s = seeds[K];
-            if ((MOD - 1) % 3 == 0) t = power(primitive, s / 3);
-            else {
-                long long inv3_phi = (2 * MOD - 1) / 3;
-                t = power(primitive, (s * inv3_phi) % (MOD - 1));
-            }
-        }
-    }
-    else if (Qc == 0) {
-        t = 0;
-    }
-    else { // 1-Parameter Table Lookup
-        long long P3 = Pc * Pc % MOD * Pc % MOD;
-        long long P3_inv = inverse(P3);
-        long long M = Qc * Qc % MOD * P3_inv % MOD;
-        long long z_val = cubic_z[M];
-        t = z_val * Qc % MOD * inverse(Pc) % MOD;
-    }
-
-    long long z = (t - Ac * inv3) % MOD;
-    if (z < 0) z += MOD;
-
-    // 5. Split Quartic into Two Quadratics
     long long lambdas[4];
-    long long z2_val = (2 * z) % MOD;
 
-    if (z2_val == 0) { // Bi-quadratic case (q = 0)
-        long long delta_u = (p * p - 4 * r_val) % MOD;
-        if (delta_u < 0) delta_u += MOD;
+    // 3. Early branch for Bi-quadratic (Crucial to prevent Ferrari non-residue crash)
+    if (q == 0) {
+        long long r2 = add(r_val, r_val);
+        long long r4 = add(r2, r2);
+        long long delta_u = sub(mul(p, p), r4);
 
-        long long sq_u = delta_u != 0 ? power(primitive, seeds[delta_u] >> 1) : 0;
-        long long u1 = (MOD - p + sq_u) % MOD * inv2 % MOD;
-        long long u2 = (MOD - p - sq_u + MOD) % MOD * inv2 % MOD;
+        long long sq_u = 0;
+        if (delta_u != 0) {
+            long long k_u = seeds[delta_u];
+            if (k_u & 1) throw std::invalid_argument("Matrix Diagonalize Error: 4x4 biquadratic delta_u non-residue.");
+            sq_u = power(primitive, k_u >> 1);
+        }
+
+        long long neg_p = sub(0, p);
+        long long u1 = mul(add(neg_p, sq_u), inv2);
+        long long u2 = mul(sub(neg_p, sq_u), inv2);
 
         long long y1 = 0, y2 = 0, y3 = 0, y4 = 0;
-        if (u1 != 0) { long long s1 = power(primitive, seeds[u1] >> 1); y1 = s1; y2 = MOD - s1; }
-        if (u2 != 0) { long long s2 = power(primitive, seeds[u2] >> 1); y3 = s2; y4 = MOD - s2; }
-
+        if (u1 != 0) {
+            long long k1 = seeds[u1];
+            if (k1 & 1) throw std::invalid_argument("Matrix Diagonalize Error: 4x4 biquadratic u1 non-residue.");
+            long long s1 = power(primitive, k1 >> 1);
+            y1 = s1; y2 = sub(0, s1);
+        }
+        if (u2 != 0) {
+            long long k2 = seeds[u2];
+            if (k2 & 1) throw std::invalid_argument("Matrix Diagonalize Error: 4x4 biquadratic u2 non-residue.");
+            long long s2 = power(primitive, k2 >> 1);
+            y3 = s2; y4 = sub(0, s2);
+        }
         lambdas[0] = y1; lambdas[1] = y2; lambdas[2] = y3; lambdas[3] = y4;
     }
-    else { // Standard Ferrari split
-        long long W = power(primitive, seeds[z2_val] >> 1);
-        long long inv2W = inverse((2 * W) % MOD);
+    else {
+        // 4. Resolvent Cubic for standard Ferrari
+        long long p2 = mul(p, p);
+        long long q2 = mul(q, q);
 
-        long long term1 = (p * inv2 + z) % MOD;
-        long long term2 = (q * inv2W) % MOD;
+        long long Ac = p;
+        long long Bc = sub(mul(p2, inv4), r_val);
+        long long Cc = sub(0, mul(q2, inv8));
 
-        long long C1 = term1 - term2; if (C1 < 0) C1 += MOD;
-        long long C2 = term1 + term2; if (C2 < 0) C2 += MOD;
+        long long Ac2 = mul(Ac, Ac);
+        long long Pc = sub(Bc, mul(Ac2, inv3));
 
-        // Quadratic 1: y^2 + Wy + C1 = 0
-        long long delta1 = (W * W - 4 * C1) % MOD; if (delta1 < 0) delta1 += MOD;
-        long long sq1 = delta1 != 0 ? power(primitive, seeds[delta1] >> 1) : 0;
-        lambdas[0] = (MOD - W + sq1) % MOD * inv2 % MOD;
-        lambdas[1] = (MOD - W - sq1 + MOD) % MOD * inv2 % MOD;
+        long long Ac3 = mul(Ac2, Ac);
+        long long Ac3_inv27 = mul(Ac3, inv27);
+        long long Qc = sub(add(Cc, add(Ac3_inv27, Ac3_inv27)), mul(mul(Ac, Bc), inv3));
 
-        // Quadratic 2: y^2 - Wy + C2 = 0
-        long long delta2 = (W * W - 4 * C2) % MOD; if (delta2 < 0) delta2 += MOD;
-        long long sq2 = delta2 != 0 ? power(primitive, seeds[delta2] >> 1) : 0;
-        lambdas[2] = (W + sq2) % MOD * inv2 % MOD;
-        lambdas[3] = (W - sq2 + MOD) % MOD * inv2 % MOD;
+        long long t = 0;
+        if (Pc == 0) {
+            long long K = sub(0, Qc);
+            if (K != 0) {
+                long long s = seeds[K];
+                if (s % 3 != 0) throw std::invalid_argument("Matrix Diagonalize Error: Resolvent cubic lacks root in F_p.");
+                t = power(primitive, s / 3);
+            }
+        }
+        else if (Qc == 0) {
+            t = 0;
+        }
+        else {
+            long long P3 = mul(Pc, mul(Pc, Pc));
+            long long P3_inv = inverse(P3);
+            long long M = mul(mul(Qc, Qc), P3_inv);
+            long long z_val = cubic_z[M];
+            if (z_val == 0) throw std::invalid_argument("Matrix Diagonalize Error: Resolvent cubic lacks root in F_p.");
+            t = mul(mul(z_val, Qc), inverse(Pc));
+        }
+
+        long long z = sub(t, mul(Ac, inv3));
+        long long z2_val = add(z, z);
+
+        long long k_z = seeds[z2_val];
+        if (k_z & 1) throw std::invalid_argument("Matrix Diagonalize Error: 4x4 Ferrari W^2 non-residue.");
+        long long W = power(primitive, k_z >> 1);
+        long long inv2W = inverse(add(W, W));
+
+        long long term1 = add(mul(p, inv2), z);
+        long long term2 = mul(q, inv2W);
+
+        long long C1 = sub(term1, term2);
+        long long C2 = add(term1, term2);
+        long long W_sq = mul(W, W);
+        long long neg_W = sub(0, W);
+
+        // Quadratic 1
+        long long C1_4 = add(add(C1, C1), add(C1, C1));
+        long long delta1 = sub(W_sq, C1_4);
+        long long sq1 = 0;
+        if (delta1 != 0) {
+            long long k1 = seeds[delta1];
+            if (k1 & 1) throw std::invalid_argument("Matrix Diagonalize Error: 4x4 delta1 non-residue.");
+            sq1 = power(primitive, k1 >> 1);
+        }
+        lambdas[0] = mul(add(neg_W, sq1), inv2);
+        lambdas[1] = mul(sub(neg_W, sq1), inv2);
+
+        // Quadratic 2
+        long long C2_4 = add(add(C2, C2), add(C2, C2));
+        long long delta2 = sub(W_sq, C2_4);
+        long long sq2 = 0;
+        if (delta2 != 0) {
+            long long k2 = seeds[delta2];
+            if (k2 & 1) throw std::invalid_argument("Matrix Diagonalize Error: 4x4 delta2 non-residue.");
+            sq2 = power(primitive, k2 >> 1);
+        }
+        lambdas[2] = mul(add(W, sq2), inv2);
+        lambdas[3] = mul(sub(W, sq2), inv2);
     }
 
-    // Shift Eigenvalues back: lambda = y - a/4
-    long long shift = (MOD - a * inv4 % MOD) % MOD;
+    // 5. Shift Eigenvalues back: lambda = y - a/4
+    long long shift = sub(0, mul(a, inv4));
     for (int i = 0; i < 4; i++) {
-        lambdas[i] = (lambdas[i] + shift) % MOD;
+        lambdas[i] = add(lambdas[i], shift);
         D[i][i] = lambdas[i];
     }
 
-    // 6. Eigenspace (Null Space) Construction via Fixed-Size Gauss-Jordan
+    // 6. Eigenspace Construction via Gauss-Jordan
     bool used[4] = { false, false, false, false };
     for (int i = 0; i < 4; i++) {
         if (used[i]) continue;
         long long lambda = lambdas[i];
 
         int indices[4], m = 0;
-        for (int j = i; j < 4; j++)
+        for (int j = i; j < 4; j++) {
             if (lambdas[j] == lambda) { indices[m++] = j; used[j] = true; }
+        }
 
         long long M[4][4];
         for (int r = 0; r < 4; ++r) {
             for (int c = 0; c < 4; ++c) M[r][c] = A[r][c];
-            M[r][r] = (M[r][r] - lambda + MOD) % MOD;
+            M[r][r] = sub(M[r][r], lambda);
         }
 
         int pivot_col[4] = { -1, -1, -1, -1 };
@@ -2193,18 +2868,18 @@ inline void matrix_diagonalize_4x4(const vector<vector<long long>>& A, vector<ve
             while (pivot < 4 && M[pivot][col] == 0) pivot++;
             if (pivot == 4) continue;
 
-            if (pivot != row)
-                for (int c = col; c < 4; ++c) swap(M[row][c], M[pivot][c]);
+            if (pivot != row) {
+                for (int c = col; c < 4; ++c) std::swap(M[row][c], M[pivot][c]);
+            }
 
             long long inv_val = inverse(M[row][col]);
-            for (int c = col; c < 4; ++c) M[row][c] = (M[row][c] * inv_val) % MOD;
+            for (int c = col; c < 4; ++c) M[row][c] = mul(M[row][c], inv_val);
 
             for (int r = 0; r < 4; ++r) {
                 if (r != row && M[r][col] != 0) {
                     long long factor = M[r][col];
                     for (int c = col; c < 4; ++c) {
-                        M[r][c] = (M[r][c] - factor * M[row][c]) % MOD;
-                        if (M[r][c] < 0) M[r][c] += MOD;
+                        M[r][c] = sub(M[r][c], mul(factor, M[row][c]));
                     }
                 }
             }
@@ -2219,8 +2894,9 @@ inline void matrix_diagonalize_4x4(const vector<vector<long long>>& A, vector<ve
         for (int col = 0; col < 4; ++col) {
             if (is_free[col] && m_count < m) {
                 S[col][indices[m_count]] = 1;
-                for (int r = 0; r < row; ++r)
-                    S[pivot_col[r]][indices[m_count]] = (MOD - M[r][col]) % MOD;
+                for (int r = 0; r < row; ++r) {
+                    S[pivot_col[r]][indices[m_count]] = sub(0, M[r][col]);
+                }
                 m_count++;
             }
         }
@@ -2241,11 +2917,11 @@ inline void matrix_diagonalize_BF(vector<vector<long long>> A, vector<vector<lon
 
     long long trace = 0;
     for (int i = 0; i < n; ++i)
-        trace = (trace + A[i][i]) % MOD;
+        trace = fast_mod(trace + A[i][i]);
 
     int vc = 0; // Vector count (number of eigenvectors found so far)
     for (long long lambda = 0; lambda < MOD; ++lambda) {
-        vector<vector<long long>> ZN = Null_Space(A, Orth);
+        vector<vector<long long>> ZN = Null_Space_gpu(A, Orth);
         if (!ZN.empty()) {
             int multiplicity = ZN[0].size();
             for (int k = 0; k < multiplicity; ++k) {
@@ -2258,20 +2934,25 @@ inline void matrix_diagonalize_BF(vector<vector<long long>> A, vector<vector<lon
             if (vc == n - 1) {
                 long long eig_sum = 0;
                 for (int k = 0; k < n - 1; ++k)
-                    eig_sum = (eig_sum + D[k][k]) % MOD;
-                long long last_lambda = (trace + MOD - eig_sum) % MOD;
+                    eig_sum = fast_mod(eig_sum + D[k][k]);
+                long long last_lambda = (trace + MOD - eig_sum);
+				last_lambda >= MOD ? last_lambda -= MOD : 0;
+
                 D[n - 1][n - 1] = last_lambda;
-                long long diff = (lambda + MOD - last_lambda) % MOD;
+                long long diff = (lambda + MOD - last_lambda);
+				diff >= MOD ? diff -= MOD : 0;
                 for (int k = 0; k < n; ++k)
-                    A[k][k] = (A[k][k] + diff) % MOD;
+                    A[k][k] = fast_mod(A[k][k] + diff);
                 ZN = Null_Space(A, Orth);
                 for (int row = 0; row < n; ++row)
                     S[row][n - 1] = ZN[row][0];
                 return;
             }
         }
-        for (int j = 0; j < n; ++j)
-            A[j][j] = (A[j][j] + MOD - 1) % MOD;
+        for (int j = 0; j < n; ++j) {
+            A[j][j] = (A[j][j] + MOD - 1);
+            A[j][j] >= MOD ? A[j][j] -= MOD : 0;
+        }
     }
     throw std::invalid_argument("Matrix Diagonalize Error: Matrix is defective (not diagonalizable over F_p)");
 }
@@ -2293,7 +2974,7 @@ inline void matrix_diagonalize_BF(vector<vector<long long>> A, vector<vector<lon
 
 
 
-__global__ void build_S_and_SD_kernel(const long long* R, const long long* diag, long long* S, long long* SD, int n, long long mod) {
+__global__ void build_S_and_SD_kernel(const unsigned int* R, const unsigned int* diag, unsigned int* S, unsigned int* SD, int n, unsigned long long mod, unsigned long long mod_magic) {
     int i = blockIdx.y * blockDim.y + threadIdx.y;
     int j = blockIdx.x * blockDim.x + threadIdx.x;
 
@@ -2303,183 +2984,252 @@ __global__ void build_S_and_SD_kernel(const long long* R, const long long* diag,
 
         for (int k = 0; k <= limit; ++k) {
             // L[i][k]: 1 on diagonal, R[i][k] below diagonal
-            long long Lik = (k == i) ? 1 : R[i * n + k];
+            unsigned long long Lik = (k == i) ? 1u : R[i * n + k];
 
             // U[k][j]: R[k][j] on and above diagonal (with 0-check on diagonal)
-            long long Ukj = R[k * n + j];
-            if (k == j && Ukj == 0) Ukj = 1;
+            unsigned long long Ukj = R[k * n + j];
+            if (k == j && Ukj == 0) Ukj = 1u;
 
-            local_sum += (unsigned long long)Lik * Ukj;
-            if (local_sum >> 61) local_sum %= mod; // Deferred modulo trick
+            local_sum += Lik * Ukj;
+
+            // Deferred Barrett modulo trick inside the loop
+            if (local_sum >> 61) {
+                unsigned long long q = __umul64hi(local_sum, mod_magic);
+                unsigned long long rem = local_sum - q * mod;
+                if (rem >= mod) rem -= mod;
+                local_sum = rem;
+            }
         }
 
-        long long S_ij = local_sum % mod;
-        S[i * n + j] = S_ij;
-        SD[i * n + j] = (S_ij * diag[j]) % mod;
+        // Final Barrett reduction for S_ij
+        unsigned long long q = __umul64hi(local_sum, mod_magic);
+        unsigned long long S_ij = local_sum - q * mod;
+        if (S_ij >= mod) S_ij -= mod;
+
+        S[i * n + j] = (unsigned int)S_ij;
+
+        // Multiply by diag[j] and reduce for SD
+        unsigned long long sd_val = S_ij * diag[j];
+        unsigned long long q2 = __umul64hi(sd_val, mod_magic);
+        unsigned long long sd_rem = sd_val - q2 * mod;
+        if (sd_rem >= mod) sd_rem -= mod;
+
+        SD[i * n + j] = (unsigned int)sd_rem;
     }
 }
-
-__global__ void matmul_kernel(const long long* A, const long long* B, long long* C, int n, long long mod) {
-    int i = blockIdx.y * blockDim.y + threadIdx.y;
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if (i < n && j < n) {
-        unsigned long long local_sum = 0;
-        for (int k = 0; k < n; ++k) {
-            local_sum += (unsigned long long)A[i * n + k] * B[k * n + j];
-            if (local_sum >> 61) local_sum %= mod;
-        }
-        C[i * n + j] = local_sum % mod;
-    }
-}
-
 inline vector<vector<long long>> generate_test_matrix_gpu(int N, long long MOD, bool sparse_eigenvalues = false, bool invertible = false) {
     // ---------------------------------------------------------
-    // 1. Thread-Safe CPU RNG (Sequential)
+    // 1. Thread-Local Stream & Pinned Memory Caching
     // ---------------------------------------------------------
-    vector<long long> flat_R(N * N);
-    vector<long long> diag(N);
+    thread_local cudaStream_t stream = nullptr;
+    if (!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+        stream = nullptr;
+    }
 
+    size_t elems = (size_t)N * N;
+    size_t bytes = elems * sizeof(unsigned int);
+
+    // Persistently cached pinned memory for zero-copy CPU->GPU transfers
+    thread_local unsigned int* h_R = nullptr;
+    thread_local unsigned int* h_Final = nullptr;
+    thread_local size_t capMatrix = 0;
+
+    thread_local unsigned int* h_diag = nullptr;
+    thread_local size_t capDiag = 0;
+
+    thread_local int* h_info = nullptr;
+
+    if (stream) {
+        if (elems > capMatrix) {
+            if (h_R) cudaFreeHost(h_R);
+            if (h_Final) cudaFreeHost(h_Final);
+            capMatrix = capMatrix ? capMatrix : 4096; while (capMatrix < elems) capMatrix <<= 1;
+            if (cudaMallocHost(&h_R, capMatrix * sizeof(unsigned int)) != cudaSuccess) stream = nullptr;
+            if (cudaMallocHost(&h_Final, capMatrix * sizeof(unsigned int)) != cudaSuccess) stream = nullptr;
+        }
+        if (N > capDiag) {
+            if (h_diag) cudaFreeHost(h_diag);
+            capDiag = capDiag ? capDiag : 4096; while (capDiag < (size_t)N) capDiag <<= 1;
+            if (cudaMallocHost(&h_diag, capDiag * sizeof(unsigned int)) != cudaSuccess) stream = nullptr;
+        }
+        if (!h_info) {
+            if (cudaMallocHost(&h_info, sizeof(int)) != cudaSuccess) stream = nullptr;
+        }
+    }
+
+    if (!stream) {
+        throw std::runtime_error("Matrix Generation Error: Failed to allocate host pinned memory.");
+    }
+
+    // ---------------------------------------------------------
+    // 2. Direct Pinned Memory RNG (No redundant CPU vectors)
+    // ---------------------------------------------------------
     int pool_size = max(1, N / 100);
-    vector<long long> eigen_pool(pool_size);
+    vector<unsigned int> eigen_pool(pool_size);
     if (sparse_eigenvalues) {
         for (int i = 0; i < pool_size; ++i) {
-            long long val = get_rand(MOD);
-            if (invertible && val == 0) val = 1;
+            unsigned int val = (unsigned int)get_rand(MOD);
+            if (invertible && val == 0) val = 1u;
             eigen_pool[i] = val;
         }
     }
 
     for (int i = 0; i < N * N; ++i) {
-        flat_R[i] = get_rand(MOD);
+        h_R[i] = (unsigned int)get_rand(MOD);
     }
 
     for (int i = 0; i < N; ++i) {
         if (sparse_eigenvalues) {
-            diag[i] = eigen_pool[get_rand(MOD) % pool_size];
+            h_diag[i] = eigen_pool[get_rand(MOD) % pool_size];
         }
         else {
-            long long val = get_rand(MOD);
-            if (invertible && val == 0) val = 1;
-            diag[i] = val;
+            unsigned int val = (unsigned int)get_rand(MOD);
+            if (invertible && val == 0) val = 1u;
+            h_diag[i] = val;
         }
     }
 
     // ---------------------------------------------------------
-    // 2. Async Allocations & Setup
+    // 3. GPU Grid Configurations
     // ---------------------------------------------------------
-    cudaStream_t stream;
-    cudaStreamCreate(&stream); // Dedicated stream for TBB concurrency
-
-    size_t bytes = N * N * sizeof(long long);
-    long long* d_R, * d_diag, * d_S, * d_SD, * d_S_inv, * d_Final;
-    long long* d_mults, * d_pivot_val; // [FIX]: Added d_pivot_val
-    int* d_pivot_row, * d_info;
-    int* h_info; // Pinned memory for error checking
-
-    cudaMallocAsync(&d_R, bytes, stream);
-    cudaMallocAsync(&d_diag, N * sizeof(long long), stream);
-    cudaMallocAsync(&d_S, bytes, stream);
-    cudaMallocAsync(&d_SD, bytes, stream);
-    cudaMallocAsync(&d_S_inv, bytes, stream);
-    cudaMallocAsync(&d_Final, bytes, stream);
-
-    cudaMallocAsync(&d_mults, N * sizeof(long long), stream);
-    cudaMallocAsync(&d_pivot_row, sizeof(int), stream);
-    cudaMallocAsync(&d_pivot_val, sizeof(long long), stream); // [FIX]: Allocate d_pivot_val
-    cudaMallocAsync(&d_info, sizeof(int), stream);
-
-    cudaMallocHost(&h_info, sizeof(int));
-
-    // Zero out the info flag on the device
-    cudaMemsetAsync(d_info, 0, sizeof(int), stream);
-
-    // Copy initial data to GPU asynchronously
-    cudaMemcpyAsync(d_R, flat_R.data(), bytes, cudaMemcpyHostToDevice, stream);
-    cudaMemcpyAsync(d_diag, diag.data(), N * sizeof(long long), cudaMemcpyHostToDevice, stream);
-
-    // GPU Launch Configurations
     dim3 threads2D(16, 16);
     dim3 blocks2D((N + 15) / 16, (N + 15) / 16);
+
     int threads1D = 256;
     int blocks1D = (N + threads1D - 1) / threads1D;
 
+    // Tiled configurations specifically for matrixMulModTiledKernel
+    dim3 threadsTiled(TILE_SIZE, TILE_SIZE);
+    dim3 blocksTiled((N + TILE_SIZE - 1) / TILE_SIZE, (N + TILE_SIZE - 1) / TILE_SIZE);
+
+    cudaError_t err = cudaErrorUnknown;
+
     // ---------------------------------------------------------
-    // 3. 100% Asynchronous GPU Pipeline (No CPU Syncs)
+    // 4. Fault-Tolerant Execution Pipeline
     // ---------------------------------------------------------
+    for (int attempt = 1; attempt <= GPU_MAX_RETRIES && stream; ++attempt) {
+        err = cudaSuccess;
 
-    // Build S and SD simultaneously from R
-    build_S_and_SD_kernel << <blocks2D, threads2D, 0, stream >> > (d_R, d_diag, d_S, d_SD, N, MOD);
+        unsigned int* d_R = nullptr, * d_diag = nullptr, * d_S = nullptr, * d_SD = nullptr;
+        unsigned int* d_S_inv = nullptr, * d_Final = nullptr, * d_mults = nullptr, * d_pivot_val = nullptr;
+        int* d_pivot_row = nullptr, * d_info = nullptr;
 
-    // Invert d_S natively on the GPU 
-    initIdentityKernel << <blocks2D, threads2D, 0, stream >> > (d_S_inv, N);
+        // Async Allocations
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_R, bytes, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_diag, N * sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_S, bytes, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_SD, bytes, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_S_inv, bytes, stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_Final, bytes, stream);
 
-    for (int p = 0; p < N; ++p) {
-        // [FIX]: Pass d_pivot_val so the scalar is recorded before normalization
-        findPivotKernel << <1, 256, 0, stream >> > (
-            d_S, N, N, p, nullptr, p, d_pivot_row, d_pivot_val, d_info);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_mults, N * sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_row, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_pivot_val, sizeof(unsigned int), stream);
+        if (err == cudaSuccess) err = cudaMallocAsync(&d_info, sizeof(int), stream);
 
-        // Update singularity status on device
-        updateDetInfoKernel << <1, 1, 0, stream >> > (
-            d_pivot_row, nullptr, p, N, nullptr, d_info, MOD);
+        // State Initialization
+        if (err == cudaSuccess) err = cudaMemsetAsync(d_info, 0, sizeof(int), stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(d_R, h_R, bytes, cudaMemcpyHostToDevice, stream);
+        if (err == cudaSuccess) err = cudaMemcpyAsync(d_diag, h_diag, N * sizeof(unsigned int), cudaMemcpyHostToDevice, stream);
 
-        swapRowsKernel<true> << <blocks1D, threads1D, 0, stream >> > (
-            d_S, d_S_inv, N, N, N, p, nullptr, d_pivot_row, d_info);
+        // ENTIRE ALGORITHM QUEUED ASYNCHRONOUSLY
+        if (err == cudaSuccess) {
 
-        // [FIX]: Pass d_pivot_val to normalize without block-level race hazards
-        normalizePivotRowKernel<true> << <blocks1D, threads1D, 0, stream >> > (
-            d_S, d_S_inv, N, N, N, p, nullptr, p, d_pivot_row, MOD, d_pivot_val, d_info);
+            // Build S and SD simultaneously from R
+            build_S_and_SD_kernel << <blocks2D, threads2D, 0, stream >> > (
+                d_R, d_diag, d_S, d_SD, N, (unsigned long long)MOD, MOD_magic);
 
-        computeMultipliersKernel << <blocks1D, threads1D, 0, stream >> > (
-            d_S, N, N, p, nullptr, p, d_pivot_row, MOD, d_mults, true, d_info);
+            // Invert d_S natively on the GPU 
+            initIdentityKernel << <blocks2D, threads2D, 0, stream >> > (d_S_inv, N);
 
-        eliminateRowsKernel<true> << <blocks2D, threads2D, 0, stream >> > (
-            d_S, d_S_inv, N, N, N, p, nullptr, d_pivot_row, d_mults, MOD, d_info);
+            for (int p = 0; p < N; ++p) {
+                findPivotKernel << <1, 256, 0, stream >> > (
+                    d_S, N, N, p, nullptr, p, d_pivot_row, d_pivot_val, d_info);
+
+                updateDetInfoKernel << <1, 1, 0, stream >> > (
+                    d_pivot_row, nullptr, p, N, nullptr, d_info,
+                    (unsigned long long)MOD, MOD_magic);
+
+                swapRowsKernel<true> << <blocks1D, threads1D, 0, stream >> > (
+                    d_S, d_S_inv, N, N, N, p, nullptr, d_pivot_row, d_info);
+
+                normalizePivotRowKernel<true> << <blocks1D, threads1D, 0, stream >> > (
+                    d_S, d_S_inv, N, N, N, p, nullptr, p, d_pivot_row,
+                    (unsigned long long)MOD, MOD_magic, d_pivot_val, d_info);
+
+                computeMultipliersKernel << <blocks1D, threads1D, 0, stream >> > (
+                    d_S, N, N, p, nullptr, p, d_pivot_row,
+                    (unsigned long long)MOD, d_mults, true, d_info);
+
+                eliminateRowsKernel<true> << <blocks2D, threads2D, 0, stream >> > (
+                    d_S, d_S_inv, N, N, N, p, nullptr, d_pivot_row, d_mults,
+                    (unsigned long long)MOD, MOD_magic, d_info);
+            }
+
+            // [NEW]: Highly optimized matrix multiplication A = SD * S_inv
+            matrixMulModTiledKernel << <blocksTiled, threadsTiled, 0, stream >> > (
+                d_SD, d_S_inv, d_Final, N, N, N, (unsigned long long)MOD, MOD_magic);
+
+            err = cudaGetLastError();
+        }
+
+        // Retrieve arrays asynchronously
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(h_info, d_info, sizeof(int), cudaMemcpyDeviceToHost, stream);
+            err = cudaMemcpyAsync(h_Final, d_Final, bytes, cudaMemcpyDeviceToHost, stream);
+        }
+
+        // Pipelined memory cleanup
+        if (d_R) cudaFreeAsync(d_R, stream);
+        if (d_diag) cudaFreeAsync(d_diag, stream);
+        if (d_S) cudaFreeAsync(d_S, stream);
+        if (d_SD) cudaFreeAsync(d_SD, stream);
+        if (d_S_inv) cudaFreeAsync(d_S_inv, stream);
+        if (d_Final) cudaFreeAsync(d_Final, stream);
+        if (d_mults) cudaFreeAsync(d_mults, stream);
+        if (d_pivot_row) cudaFreeAsync(d_pivot_row, stream);
+        if (d_pivot_val) cudaFreeAsync(d_pivot_val, stream);
+        if (d_info) cudaFreeAsync(d_info, stream);
+
+        // ONE SINGLE SYNCHRONIZATION POINT
+        cudaError_t syncErr = cudaStreamSynchronize(stream);
+        if (err == cudaSuccess) err = syncErr;
+
+        if (err == cudaSuccess) break;
+
+        fprintf(stderr, "[GPU] matrix_generator attempt %d/%d failed: %s.\n",
+            attempt, GPU_MAX_RETRIES, cudaGetErrorString(err));
+
+        cudaStreamDestroy(stream);
+        stream = nullptr;
+        cudaGetLastError(); // Clear sticky state
+        if (attempt < GPU_MAX_RETRIES && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) {
+            stream = nullptr;
+        }
     }
 
-    // Final Multiplication: A = SD * S_inv
-    matmul_kernel << <blocks2D, threads2D, 0, stream >> > (d_SD, d_S_inv, d_Final, N, MOD);
-
-    // ---------------------------------------------------------
-    // 4. Single Synchronization Point
-    // ---------------------------------------------------------
-    vector<long long> flat_Final(N * N);
-
-    cudaMemcpyAsync(h_info, d_info, sizeof(int), cudaMemcpyDeviceToHost, stream);
-    cudaMemcpyAsync(flat_Final.data(), d_Final, bytes, cudaMemcpyDeviceToHost, stream);
-
-    cudaStreamSynchronize(stream); // CPU waits ONLY here
+    if (err != cudaSuccess) {
+        throw std::runtime_error("Matrix Generation Error: GPU Execution Failed.");
+    }
 
     if (*h_info == 1) {
-        throw std::invalid_argument("Error in Generation: Generated S is singular");
+        throw std::invalid_argument("Matrix Generation Error: Generated matrix S is singular (retry with different seed).");
     }
 
     // ---------------------------------------------------------
-    // 5. Cleanup
+    // 5. Convert 1D h_Final to 2D vector
     // ---------------------------------------------------------
-    cudaFreeAsync(d_R, stream);
-    cudaFreeAsync(d_diag, stream);
-    cudaFreeAsync(d_S, stream);
-    cudaFreeAsync(d_SD, stream);
-    cudaFreeAsync(d_S_inv, stream);
-    cudaFreeAsync(d_Final, stream);
-    cudaFreeAsync(d_mults, stream);
-    cudaFreeAsync(d_pivot_row, stream);
-    cudaFreeAsync(d_pivot_val, stream); // [FIX]: Free d_pivot_val
-    cudaFreeAsync(d_info, stream);
-
-    cudaFreeHost(h_info);
-    cudaStreamDestroy(stream);
-
-    // Convert to 2D vector for return
     vector<vector<long long>> Out(N, vector<long long>(N));
     for (int i = 0; i < N; ++i) {
-        copy(flat_Final.begin() + i * N, flat_Final.begin() + (i + 1) * N, Out[i].begin());
+        unsigned int* src = h_Final + i * N;
+        long long* dst = Out[i].data();
+        for (int j = 0; j < N; ++j) {
+            dst[j] = (long long)src[j];
+        }
     }
 
     return Out;
 }
-
 
 inline vector<vector<long long>> generate_test_matrix(int N, long long MOD, bool sparse_eigenvalues = false, bool invertible = false) {
     // 1. Thread-Safe RNG: Pre-generate all random numbers sequentially.
@@ -2586,7 +3336,7 @@ namespace PolyMath {
         vector<long long> C(A.size() + B.size() - 1, 0);
         for (size_t i = 0; i < A.size(); ++i) {
             for (size_t j = 0; j < B.size(); ++j) {
-                C[i + j] = (C[i + j] + A[i] * B[j]) % MOD;
+                C[i + j] = fast_mod(C[i + j] + A[i] * B[j]);
             }
         }
         trim(C);
@@ -2594,19 +3344,23 @@ namespace PolyMath {
     }
 
     // O(N^2) Polynomial Long Division (Returns remainder A % B)
+    // OPTIMIZATION: B is passed by const ref and assumed trimmed to avoid redundant copies
     vector<long long> mod(vector<long long> A, const vector<long long>& B, long long MOD) {
         trim(A);
-        vector<long long> b = B; trim(b);
-        if (b.size() == 1 && b[0] == 0) return { 0 }; // Div by zero fallback
-        if (A.size() < b.size()) return A;
+        if (B.size() == 1 && B[0] == 0) return { 0 }; // Div by zero fallback
+        if (A.size() < B.size()) return A;
 
-        long long inv_lead = inverse(b.back()); // Needs your global inverse()
-        for (int i = A.size() - 1; i >= (int)b.size() - 1; --i) {
+        long long inv_lead = inverse(B.back()); // Needs your global inverse()
+        for (int i = A.size() - 1; i >= (int)B.size() - 1; --i) {
             if (A[i] == 0) continue;
-            long long factor = (A[i] * inv_lead) % MOD;
-            for (size_t j = 0; j < b.size() - 1; ++j) {
-                long long sub = (factor * b[j]) % MOD;
-                A[i - b.size() + 1 + j] = (A[i - b.size() + 1 + j] - sub + MOD) % MOD;
+            long long factor = fast_mod(A[i] * inv_lead);
+            for (size_t j = 0; j < B.size() - 1; ++j) {
+                long long sub = fast_mod(factor * B[j]);
+                int idx = i - B.size() + 1 + j; // Cache index calculation
+
+                // OPTIMIZATION: Fast deferred modulo instead of fast_mod()
+                A[idx] = A[idx] - sub + MOD;
+                if (A[idx] >= MOD) A[idx] -= MOD;
             }
             A[i] = 0; // Analytically guaranteed
         }
@@ -2617,23 +3371,26 @@ namespace PolyMath {
     // O(N^2) Polynomial Long Division (Returns QUOTIENT A / B)
     vector<long long> div(vector<long long> A, const vector<long long>& B, long long MOD) {
         trim(A);
-        vector<long long> b = B; trim(b);
-        if (b.size() == 1 && b[0] == 0) return { 0 }; // Div by zero fallback
-        if (A.size() < b.size()) return { 0 };
+        if (B.size() == 1 && B[0] == 0) return { 0 }; // Div by zero fallback
+        if (A.size() < B.size()) return { 0 };
 
-        vector<long long> Q(A.size() - b.size() + 1, 0);
-        long long inv_lead = inverse(b.back());
+        vector<long long> Q(A.size() - B.size() + 1, 0);
+        long long inv_lead = inverse(B.back());
 
-        for (int i = A.size() - 1; i >= (int)b.size() - 1; --i) {
+        for (int i = A.size() - 1; i >= (int)B.size() - 1; --i) {
             if (A[i] == 0) continue;
-            long long factor = (A[i] * inv_lead) % MOD;
+            long long factor = fast_mod(A[i] * inv_lead);
 
             // Store in quotient
-            Q[i - b.size() + 1] = factor;
+            Q[i - B.size() + 1] = factor;
 
-            for (size_t j = 0; j < b.size() - 1; ++j) {
-                long long sub = (factor * b[j]) % MOD;
-                A[i - b.size() + 1 + j] = (A[i - b.size() + 1 + j] - sub + MOD) % MOD;
+            for (size_t j = 0; j < B.size() - 1; ++j) {
+                long long sub = fast_mod(factor * B[j]);
+                int idx = i - B.size() + 1 + j;
+
+                // OPTIMIZATION: Fast deferred modulo
+                A[idx] = A[idx] - sub + MOD;
+                if (A[idx] >= MOD) A[idx] -= MOD;
             }
             A[i] = 0; // Analytically guaranteed
         }
@@ -2643,11 +3400,15 @@ namespace PolyMath {
 
     // O(N^2 * log K) Binary Exponentiation for Polynomials: (base^exp) % P
     vector<long long> pow_mod(vector<long long> base, long long exp, const vector<long long>& P, long long MOD) {
+        // OPTIMIZATION: Trim P exactly once rather than inside every mod() call
+        vector<long long> P_trimmed = P;
+        trim(P_trimmed);
+
         vector<long long> res = { 1 };
         while (exp > 0) {
-            if (exp % 2 == 1) res = mod(mul(res, base, MOD), P, MOD);
-            base = mod(mul(base, base, MOD), P, MOD);
-            exp /= 2;
+            if (exp & 1) res = mod(mul(res, base, MOD), P_trimmed, MOD);
+            base = mod(mul(base, base, MOD), P_trimmed, MOD);
+            exp >>= 1;
         }
         return res;
     }
@@ -2658,12 +3419,12 @@ namespace PolyMath {
         while (!(B.size() == 1 && B[0] == 0)) {
             vector<long long> R = mod(A, B, MOD);
             A = B;
-            B = R;
+            B = R; // R is naturally trimmed by mod(), so B stays trimmed
         }
         // Normalize so leading coefficient is 1
         if (A.size() > 0 && A.back() != 1) {
             long long inv = inverse(A.back());
-            for (long long& x : A) x = (x * inv) % MOD;
+            for (long long& x : A) x = fast_mod(x * inv);
         }
         return A;
     }
@@ -2697,22 +3458,22 @@ HessenbergResult reduce_to_hessenberg_with_V(vector<vector<long long>> H, long l
         long long inv = inverse(H[r + 1][r]);
         for (int i = r + 2; i < n; ++i) {
             if (H[i][r] != 0) {
-                long long factor = (H[i][r] * inv) % MOD;
+                long long factor = fast_mod(H[i][r] * inv);
 
                 // Row operations on H
                 for (int j = r; j < n; ++j) {
-                    H[i][j] = (H[i][j] - factor * H[r + 1][j]) % MOD;
+                    H[i][j] -= fast_mod(factor * H[r + 1][j]);
                     if (H[i][j] < 0) H[i][j] += MOD;
                 }
 
                 // Column operations on H
                 for (int j = 0; j < n; ++j) {
-                    H[j][r + 1] = (H[j][r + 1] + factor * H[j][i]) % MOD;
+                    H[j][r + 1] = fast_mod(H[j][r + 1] + factor * H[j][i]);
                 }
 
                 // Column operations on V (Using V_T makes this a cache-friendly horizontal scan)
                 for (int j = 0; j < n; ++j) {
-                    V_T[r + 1][j] = (V_T[r + 1][j] + factor * V_T[i][j]) % MOD;
+                    V_T[r + 1][j] = fast_mod(V_T[r + 1][j] + factor * V_T[i][j]);
                 }
             }
         }
@@ -2731,7 +3492,7 @@ vector<long long> get_char_poly_unreduced_hessenberg(const vector<vector<long lo
     int m = end - start + 1;
     if (m == 1) {
         // Char poly of 1x1 matrix [h] is x - h
-        return { (MOD - H[start][start]) % MOD, 1 };
+        return { fast_mod(MOD - H[start][start]), 1 };
     }
 
     // Krylov sequence starting with e_1 = [1, 0, ..., 0]^T
@@ -2745,7 +3506,7 @@ vector<long long> get_char_poly_unreduced_hessenberg(const vector<vector<long lo
         vector<long long> next_v(m, 0);
         for (int i = 0; i <= min(m - 1, j + 1); ++i) {
             for (int k = max(0, i - 1); k <= min(m - 1, j); ++k) {
-                next_v[i] = (next_v[i] + H[start + i][start + k] * curr[k]) % MOD;
+                next_v[i] = fast_mod(next_v[i] + H[start + i][start + k] * curr[k]);
             }
         }
         curr = next_v;
@@ -2753,7 +3514,7 @@ vector<long long> get_char_poly_unreduced_hessenberg(const vector<vector<long lo
 
     // Solve K * c = -H^m * e_1
     vector<long long> target(m, 0);
-    for (int i = 0; i < m; ++i) target[i] = (MOD - curr[i]) % MOD;
+    for (int i = 0; i < m; ++i) target[i] = fast_mod(MOD - curr[i]);
 
     vector<long long> c(m, 0);
     for (int i = m - 1; i >= 0; --i) {
@@ -2761,10 +3522,10 @@ vector<long long> get_char_poly_unreduced_hessenberg(const vector<vector<long lo
         for (int j = i + 1; j < m; ++j) {
             // (MOD - K) handles the implicit subtraction: target - (K * c)
             sum += (unsigned long long)(MOD - K[i][j]) * c[j];
-            if (sum >> 61) sum %= MOD; // Defer modulo safely
+            if (sum >> 61) sum = fast_mod(sum); // Defer modulo safely
         }
-        sum %= MOD;
-        c[i] = (sum * inverse(K[i][i])) % MOD;
+        sum = fast_mod(sum);
+        c[i] = fast_mod(sum * inverse(K[i][i]));
     }
 
     c.push_back(1); // Explicitly append the leading 1 for x^m
@@ -2794,7 +3555,7 @@ vector<vector<long long>> get_hessenberg_nullspace(const vector<vector<long long
 
     vector<vector<long long>> M = H;
     for (int i = 0; i < n; ++i) {
-        M[i][i] = (M[i][i] - lambda) % MOD;
+        M[i][i] -= lambda;
         if (M[i][i] < 0) M[i][i] += MOD;
     }
 
@@ -2814,14 +3575,14 @@ vector<vector<long long>> get_hessenberg_nullspace(const vector<vector<long long
         pivot_col_to_row[col] = row;
 
         long long inv = inverse(M[row][col]);
-        for (int j = col; j < n; ++j) M[row][j] = (M[row][j] * inv) % MOD;
+        for (int j = col; j < n; ++j) M[row][j] = fast_mod(M[row][j] * inv);
 
         // OPTIMIZATION: Bounded elimination. We never have to eliminate rows below col + 1.
         for (int i = row + 1; i < limit; ++i) {
             if (M[i][col] != 0) {
                 long long factor = M[i][col];
                 for (int j = col + 1; j < n; ++j) {
-                    long long sub = (factor * M[row][j]) % MOD;
+                    long long sub = fast_mod(factor * M[row][j]);
                     M[i][j] = M[i][j] - sub + MOD;
 					if (M[i][j] >= MOD) M[i][j] -= MOD;
                 }
@@ -2845,10 +3606,11 @@ vector<vector<long long>> get_hessenberg_nullspace(const vector<vector<long long
                     for (int j = c + 1; j <= free_col; ++j) {
                         if (vec[j]) {
                             val += (unsigned long long)M[r][j] * vec[j];
-                            if (val >> 61) val %= MOD;
+                            if (val >> 61) val = fast_mod(val);
                         }
                     }
-                    vec[c] = (MOD - (val % MOD)) % MOD;
+                    vec[c] = MOD - fast_mod(val);
+                    if (vec[c] >= MOD) vec[c] -= MOD;
                 }
             }
             basis.push_back(vec);
@@ -2861,9 +3623,10 @@ vector<vector<long long>> get_hessenberg_nullspace(const vector<vector<long long
 void cz_split(const vector<long long>& poly, vector<long long>& roots, long long MOD) {
     if (poly.size() == 2) {
         // Degree 1 polynomial: c_1 * x + c_0 = 0 => x = -c_0 / c_1
-        long long root = (MOD - poly[0]) % MOD;
+        long long root = (MOD - poly[0]);
+		if (root >= MOD) root -= MOD;
         long long inv_c1 = inverse(poly[1]);
-        roots.push_back((root * inv_c1) % MOD);
+        roots.push_back(fast_mod(root * inv_c1));
         return;
     }
     if (poly.size() <= 1) return;
@@ -2872,8 +3635,9 @@ void cz_split(const vector<long long>& poly, vector<long long>& roots, long long
     vector<long long> a = { get_rand(MOD), 1 }; // a(x) = x + c
 
     // Compute d(x) = gcd(a(x)^((p-1)/2) - 1, poly(x))
-    vector<long long> a_pow = PolyMath::pow_mod(a, (MOD - 1) / 2, poly, MOD);
-    a_pow[0] = (a_pow[0] - 1 + MOD) % MOD; // Subtract 1
+    vector<long long> a_pow = PolyMath::pow_mod(a, (MOD - 1) >> 1, poly, MOD);
+    a_pow[0] = (a_pow[0] - 1 + MOD); // Subtract 1
+	if (a_pow[0] >= MOD) a_pow[0] -= MOD;
 
     vector<long long> d = PolyMath::gcd(a_pow, poly, MOD);
 
@@ -2901,9 +3665,9 @@ vector<long long> find_roots_Fp(const vector<long long>& poly, long long MOD) {
     vector<long long> x_pow_p = PolyMath::pow_mod(X, MOD, p, MOD);
 
     // 2. Subtract x: (x^p - x) mod P
-    x_pow_p[0] = (x_pow_p[0] - 0 + MOD) % MOD; // Constant term
     if (x_pow_p.size() < 2) x_pow_p.resize(2, 0);
-    x_pow_p[1] = (x_pow_p[1] - 1 + MOD) % MOD; // x term
+    x_pow_p[1] = x_pow_p[1] - 1 + MOD; // x term
+	if (x_pow_p[1] >= MOD) x_pow_p[1] -= MOD;
     PolyMath::trim(x_pow_p);
 
     // 3. g(x) = gcd(x^p - x, P(x)). This polynomial contains only the distinct linear factors.
@@ -2961,12 +3725,12 @@ void matrix_diagonalize_krylov(const vector<vector<long long>>& A, vector<vector
                         for (int c_idx = 0; c_idx < n; ++c_idx) {
                             if (y[c_idx]) {
                                 sum += (long long)hess.V[r_idx][c_idx] * y[c_idx];
-                                if (sum >> 61) sum %= MOD;
+                                if (sum >> 61) sum = fast_mod(sum);
                             }
                         }
                         
                         // Modulo happens exactly once per row instead of randomly inside the loop
-                        S[r_idx][current_col] = (long long)(sum % MOD);
+                        S[r_idx][current_col] = fast_mod(sum);
                     }
                     
                     // Safely write the eigenvalue to the diagonal
@@ -2974,6 +3738,37 @@ void matrix_diagonalize_krylov(const vector<vector<long long>>& A, vector<vector
                 }
             }
         });
+}
+
+// Finds roots of P(x) that belong to the set of candidates (seed2 * omega)
+// Time Complexity: O(N^2 * log d + N^2 * log MOD)
+vector<long long> find_shifted_candidate_roots(const vector<long long>& poly, long long d, long long seed2, long long MOD) {
+    vector<long long> p = poly;
+    PolyMath::trim(p);
+    if (p.size() <= 1) return {};
+
+    // 1. Calculate A = seed2^d
+    long long A = power(seed2, d);
+
+    // 2. Compute x^d mod P(x) in O(N^2 log d)
+    vector<long long> X = { 0, 1 };
+    vector<long long> x_pow_d = PolyMath::pow_mod(X, d, p, MOD);
+
+    // 3. Subtract A to form (x^d - A) mod P(x)
+    if (x_pow_d.empty()) x_pow_d.push_back(0);
+    x_pow_d[0] = (x_pow_d[0] - A + MOD);
+	if (x_pow_d[0] >= MOD) x_pow_d[0] -= MOD;
+    PolyMath::trim(x_pow_d);
+
+    // 4. g(x) = gcd(x^d - A, P(x)). 
+    // This instantly filters out any eigenvalues that don't match your seed2 * omega structure!
+    vector<long long> g = PolyMath::gcd(x_pow_d, p, MOD);
+
+    // 5. Extract the exact numbers from g(x) using Cantor-Zassenhaus
+    vector<long long> exact_roots;
+    cz_split(g, exact_roots, MOD);
+
+    return exact_roots;
 }
 
 //// 5. Updated Main Wrapper (Sequential Version)
@@ -3157,7 +3952,7 @@ inline void matrix_diagonalize_henry(vector<vector<long long>> A, vector<vector<
                     vector<vector<long long>> St(m_size, vector<long long>(m_size, 0));
                     vector<int> eigspace_dim;
 
-                    long long seed = seeds[FE[m_idx]] * inverse(MOD_decompose[pi]) % MOD;
+                    long long seed = fast_mod(seeds[FE[m_idx]] * inverse(MOD_decompose[pi]));
                     long long seed2 = power(primitive, seed);
 
                     struct RootResult {
@@ -3168,20 +3963,20 @@ inline void matrix_diagonalize_henry(vector<vector<long long>> A, vector<vector<
 
                     std::mutex roots_mtx;
                     atomic<int> local_eigvec_count{ 0 };
-                    if (roots_size <= 5) {
+                    if (roots_size <= 7) {
                         tbb::parallel_for(tbb::blocked_range<int>(0, roots_size),
                             [&](const tbb::blocked_range<int>& inner_r) {
                                 for (int i = inner_r.begin(); i != inner_r.end(); ++i) {
                                     if (local_eigvec_count.load(std::memory_order_relaxed) >= m_size) return;
 
-                                    long long candidate = seed2 * ones_roots[MOD_decompose[pi]][i] % MOD;
+                                    long long candidate = fast_mod(seed2 * ones_roots[MOD_decompose[pi]][i]);
                                     vector<vector<long long>> query = PM;
                                     for (int j = 0; j < query.size(); ++j) {
                                         query[j][j] -= candidate;
                                         if (query[j][j] < 0) query[j][j] += MOD;
                                     }
 
-                                    vector<vector<long long>> ZN = query.size() > 30 ? Null_Space_gpu(query, Orth) : Null_Space(query, Orth);
+                                    vector<vector<long long>> ZN = query.size() > 100 ? Null_Space_gpu(query, Orth) : Null_Space(query, Orth);
 
                                     if (!ZN.empty()) {
                                         std::lock_guard<std::mutex> lock(roots_mtx);
@@ -3194,7 +3989,7 @@ inline void matrix_diagonalize_henry(vector<vector<long long>> A, vector<vector<
                     }
                     else {
                         HessenbergResult hess_PM = reduce_to_hessenberg_with_V(PM, MOD);
-                        vector<long long> fp_roots = find_roots_Fp(get_char_poly_krylov(hess_PM.H, MOD), MOD);
+                        vector<long long> fp_roots = find_shifted_candidate_roots(get_char_poly_krylov(hess_PM.H, MOD), roots_size, seed2, MOD);
 
                         tbb::parallel_for(tbb::blocked_range<size_t>(0, fp_roots.size()),
                             [&](const tbb::blocked_range<size_t>& inner_r) {
@@ -3230,7 +4025,7 @@ inline void matrix_diagonalize_henry(vector<vector<long long>> A, vector<vector<
                         current_col += root.ZN[0].size();
                     }
 
-                    vector<vector<long long>> mt = St.size() > 30 ? matrix_inverse_gpu(St) * M[m_idx] * St : matrix_inverse(St) * M[m_idx] * St;
+                    vector<vector<long long>> mt = St.size() > 100 ? matrix_inverse_gpu(St) * (M[m_idx] * St) : matrix_inverse(St) * (M[m_idx] * St);
                     for (int i = 0; i < St.size(); ++i)
                         copy(St[i].begin(), St[i].end(), ST[i + local_stp].begin() + local_stp);
                     matrix_chop(local_result.new_matrices, mt, eigspace_dim);
@@ -3843,15 +4638,25 @@ inline void EX_FULL() {
         outfile << text;
         };
 
-    print_and_write("Initializing inverse cache for field F_p...\n");
-    for (long long i = 1; i < MOD; ++i)
-        inverse(i);
+    //print_and_write("Initializing inverse cache for field F_p...\n");
+    //for (long long i = 1; i < MOD; ++i)
+    //    inverse(i);
     print_and_write("Cache initialized.\n\n");
 
+    int protocol = 3;
     vector<int> N_values;
-    for (int i = 1; i <= 10; ++i)
-        N_values.push_back(i * 300);
-    //vector<int> N_values = { 2100, 2400, 2700, 3000 };
+    if (protocol == 1) {
+        for (int i = 1; i <= 10; ++i)
+            N_values.push_back(100 * (1 << i)); // (1 << i) is 2^i
+    }
+    else if (protocol == 2) {
+        for (int i = 1; i <= 10; ++i)
+            N_values.push_back(300 * i);
+    }
+    else if (protocol == 3) {
+        for (int i = 6; i <= 12; ++i)
+            N_values.push_back(500 * i);
+    }
 
     print_and_write("=======================================================================================================================================\n");
     // Dynamically insert the MOD value using std::to_string
@@ -3880,7 +4685,7 @@ inline void EX_FULL() {
             while (!matrix_generated) {
                 try {
                     printf("G");
-                    A = generate_test_matrix_gpu(N, MOD, false, true);
+                    A = generate_test_matrix_gpu(N, MOD, true, true);
                     matrix_generated = true;
                 }
                 catch (const std::exception& e) {
@@ -3900,6 +4705,7 @@ inline void EX_FULL() {
                     std::vector<std::vector<long long>> S_henry, D_henry;
                     auto start_henry = std::chrono::high_resolution_clock::now();
                     matrix_diagonalize_henry(A, S_henry, D_henry, false);
+					//matrix_diagonalize_2x2(A, S_henry, D_henry);
                     auto end_henry = std::chrono::high_resolution_clock::now();
 
                     if (A * S_henry != S_henry * D_henry) {
@@ -3915,15 +4721,15 @@ inline void EX_FULL() {
                     printf("K");
                     std::vector<std::vector<long long>> S_krylov, D_krylov;
                     auto start_krylov = std::chrono::high_resolution_clock::now();
-                    matrix_diagonalize_krylov(A, S_krylov, D_krylov, MOD);
+                    //matrix_diagonalize_krylov(A, S_krylov, D_krylov, MOD);
                     auto end_krylov = std::chrono::high_resolution_clock::now();
 
-                    if (A * S_krylov != S_krylov * D_krylov) {
-                        throw std::runtime_error("Krylov Diagonalization Error: A*S != S*D");
-                    }
-                    if (matrix_rank_gpu(S_krylov) != N) {
-                        throw std::runtime_error("Krylov Diagonalization Error: S is not full rank");
-                    }
+                    //if (A * S_krylov != S_krylov * D_krylov) {
+                    //    throw std::runtime_error("Krylov Diagonalization Error: A*S != S*D");
+                    //}
+                    //if (matrix_rank_gpu(S_krylov) != N) {
+                    //    throw std::runtime_error("Krylov Diagonalization Error: S is not full rank");
+                    //}
 
                     std::chrono::duration<double> duration_krylov = end_krylov - start_krylov;
 
@@ -3993,6 +4799,179 @@ inline void EX_FULL() {
     print_and_write("=======================================================================================================================================\n");
 
     // 4. Close the file and notify the user using the dynamic filename
+    outfile.close();
+    printf("Results successfully saved to '%s'\n", filename.c_str());
+}
+
+// --- Experiment: Matrix Inverse vs Null Space Performance and Correctness (Parallelized with TBB) ---
+inline void EX_NULL_AND_INVERSE() {
+    string filename = "experiment_null_inverse_results_" + to_string(MOD) + ".txt";
+    ofstream outfile(filename);
+    if (!outfile.is_open()) {
+        printf("Error: Could not open %s for writing.\n", filename.c_str());
+        return;
+    }
+
+    auto print_and_write = [&](const string& text) {
+        printf("%s", text.c_str());
+        outfile << text;
+        };
+
+    print_and_write("Initializing inverse cache for field F_p...\n");
+    for (long long i = 1; i < MOD; ++i)
+        inverse(i);
+    print_and_write("Cache initialized.\n\n");
+
+    vector<int> N_values;
+    for (int i = 1; i <= 10; ++i)
+        N_values.push_back(i * 300);
+
+    print_and_write("=======================================================================================================================================\n");
+    print_and_write("Experiment: Matrix Inverse vs Null Space (GPU) (" + to_string(MOD) + ")\n");
+    print_and_write("=======================================================================================================================================\n");
+    print_and_write("N\tTrials\tInverse(s)\tInverse(x)\t|\tNullSpace(s)\tNullSpace(x)\n");
+    print_and_write("---------------------------------------------------------------------------------------------------------------------------------------\n");
+
+    int prev_N = 0;
+    double prev_avg_inverse = 0.0;
+    double prev_avg_nullspace = 0.0;
+
+    for (int N : N_values) {
+        int num_trials = (N <= 1500) ? 100 : 10;
+
+        double total_time_inverse = 0.0;
+        double total_time_nullspace = 0.0;
+        tbb::spin_mutex mtx;
+
+        // Parallelize trials using TBB
+        tbb::parallel_for(0, num_trials, [&](int trial) {
+            vector<vector<long long>> A;
+
+            // 1. Guard Matrix Generation Separately
+            bool matrix_generated = false;
+            while (!matrix_generated) {
+                try {
+                    {
+                        tbb::spin_mutex::scoped_lock lock(mtx);
+                        printf("G");
+                    }
+                    A = generate_test_matrix_gpu(N, MOD, false, true);
+                    matrix_generated = true;
+                }
+                catch (const exception& e) {
+                    tbb::spin_mutex::scoped_lock lock(mtx);
+                    printf("\n[Matrix Gen Error] %s - Retrying matrix generation...\n", e.what());
+                }
+                catch (...) {
+                    tbb::spin_mutex::scoped_lock lock(mtx);
+                    printf("\n[Matrix Gen Error] Unknown exception - Retrying matrix generation...\n");
+                }
+            }
+
+            // 2. Guard Algorithms and retry with the SAME matrix if they fail
+            bool trial_successful = false;
+            while (!trial_successful) {
+                try {
+                    // --- Time Matrix Inverse ---
+                    {
+                        tbb::spin_mutex::scoped_lock lock(mtx);
+                        printf("I");
+                    }
+                    auto start_inverse = chrono::high_resolution_clock::now();
+                    vector<vector<long long>> A_inv = matrix_inverse_gpu(A);
+                    auto end_inverse = chrono::high_resolution_clock::now();
+
+                    // Correctness Check for Inverse: A * A^-1 == I (modulo MOD)
+                    vector<vector<long long>> identity_mat = I_n(N);
+                    vector<vector<long long>> product_inv = A * A_inv;
+                    for (int i = 0; i < N; ++i) {
+                        for (int j = 0; j < N; ++j) {
+                            if (product_inv[i][j] != identity_mat[i][j]) {
+                                throw runtime_error("Matrix Inverse Error: A * A^-1 != I");
+                            }
+                        }
+                    }
+
+                    chrono::duration<double> duration_inverse = end_inverse - start_inverse;
+
+                    // --- Time Null Space of (A - I_n(N)) ---
+                    {
+                        tbb::spin_mutex::scoped_lock lock(mtx);
+                        printf("N");
+                    }
+                    vector<vector<long long>> M = A - identity_mat;
+                    auto start_nullspace = chrono::high_resolution_clock::now();
+                    vector<vector<long long>> ZN = Null_Space_gpu(M, false);
+                    auto end_nullspace = chrono::high_resolution_clock::now();
+
+                    int ra = matrix_rank_gpu(A);
+                    if (N > ra) {
+                        if (N - ra != ZN[0].size()) {
+                            throw runtime_error("Null Space Error: Dimension mismatch");
+                        }
+
+                        // Correctness Check for Null Space: (A - I) * Nullspace == 0 (modulo MOD)
+                        if (!ZN.empty()) {
+                            vector<vector<long long>> product_null = M * ZN;
+                            for (size_t i = 0; i < product_null.size(); ++i) {
+                                for (size_t j = 0; j < product_null[i].size(); ++j) {
+                                    if (product_null[i][j] != 0) {
+                                        throw runtime_error("Null Space Error: (A - I) * Nullspace != 0");
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    chrono::duration<double> duration_nullspace = end_nullspace - start_nullspace;
+
+                    // Safely add to total times using a mutex lock
+                    {
+                        tbb::spin_mutex::scoped_lock lock(mtx);
+                        total_time_inverse += duration_inverse.count();
+                        total_time_nullspace += duration_nullspace.count();
+                    }
+
+                    trial_successful = true;
+                }
+                catch (const exception& e) {
+                    tbb::spin_mutex::scoped_lock lock(mtx);
+                    printf("\n[Error] %s - Retrying trial with SAME matrix...\n", e.what());
+                }
+                catch (...) {
+                    tbb::spin_mutex::scoped_lock lock(mtx);
+                    printf("\n[Error] Unknown exception occurred - Retrying trial with SAME matrix...\n");
+                }
+            }
+            });
+
+        printf("\n");
+
+        double avg_inverse = total_time_inverse / num_trials;
+        double avg_nullspace = total_time_nullspace / num_trials;
+
+        char buffer[512];
+
+        if (prev_N > 0 && prev_avg_inverse > 0.0 && prev_avg_nullspace > 0.0) {
+            double exp_inverse = log(avg_inverse / prev_avg_inverse) / log((double)N / prev_N);
+            double exp_nullspace = log(avg_nullspace / prev_avg_nullspace) / log((double)N / prev_N);
+
+            snprintf(buffer, sizeof(buffer), "%d\t%d\t%lf\t%lf\t|\t%lf\t%lf\n",
+                N, num_trials, avg_inverse, exp_inverse, avg_nullspace, exp_nullspace);
+        }
+        else {
+            snprintf(buffer, sizeof(buffer), "%d\t%d\t%lf\tN/A\t\t|\t%lf\tN/A\n",
+                N, num_trials, avg_inverse, avg_nullspace);
+        }
+
+        print_and_write(buffer);
+
+        prev_N = N;
+        prev_avg_inverse = avg_inverse;
+        prev_avg_nullspace = avg_nullspace;
+    }
+
+    print_and_write("=======================================================================================================================================\n");
     outfile.close();
     printf("Results successfully saved to '%s'\n", filename.c_str());
 }
@@ -4173,13 +5152,13 @@ int main()
 
 
     vector<long long> mod_values = {
-        100663291,  // 2*3*3*3*5*7*13*16*241
+        //100663291,  // 2*3*3*3*5*7*13*16*241
         131071,     // 2*3*5*17*257
-        524287,     // 2*3*3*3*7*19*73
+        //524287,     // 2*3*3*3*7*19*73
 
-        100000007,  // 2*491*101833
-        653659,     // 2*3*108943
-        565127,     // Safe prime
+        //100000007,  // 2*491*101833
+        //653659,     // 2*3*108943
+        //565127,     // Safe prime
     };
 
     for (long long current_mod : mod_values) {
@@ -4192,14 +5171,15 @@ int main()
         Initiation();
 
 		EX_FULL();
+        //EX_NULL_AND_INVERSE();
     }
 
 
 
 
 
- //   MOD = 653659;
-	//Initiation();
+    MOD = 653659;
+	Initiation();
 
 	//vector<vector<long long>> M = generate_test_matrix_gpu(3000, MOD);
  //   
@@ -4218,15 +5198,20 @@ int main()
  //   printf("GPU Time taken: %.3f ms\n", time_gpu.count());
 
 
- //   vector<vector<long long>> M = generate_test_matrix(5, MOD, false, true);
+    vector<vector<long long>> M = generate_test_matrix(2, MOD, false, true), S, D;
 	//vector<vector<long long>> D = I_n(5);
 	//D[0][0] = 3, D[1][1] = 2, D[2][2] = 4, D[3][3] = 1, D[4][4] = 0;
  //   M = M * D * matrix_inverse(M);
+
 	//vector<vector<long long>> MP_1 = matrix_power(M, MOD - 1);
  //   matrix_print(MP_1);
  //   matrix_print(Null_Space(MP_1 - I_n(5), false));
  //   matrix_print(Null_Space(MP_1, false));
  //   matrix_print(Null_Space(M, false));
+
+    matrix_diagonalize_2x2(M, S, D);
+    matrix_print(M);
+	matrix_print(S * D * matrix_inverse(S));
 
 
 
