@@ -1,105 +1,112 @@
 # Linear_Algebra_Matrix
 
-This repository provides C++17 implementations for matrix and vector calculations, covering both exact rational arithmetic and modular arithmetic over Galois Fields. No external libraries or extensions are required; all code runs with basic C++17.
+Exact linear algebra in C++: matrices over the rationals and the reals, and matrices over prime fields F_p,
+including the Spectral diagonalization algorithm of the paper in [`paper/`](paper/).
 
----
+## Contents
 
-## Features
+| Path | What it is |
+| --- | --- |
+| [`paper/spectral_diagonalization.pdf`](paper/spectral_diagonalization.pdf) | The paper *A Parallel Spectral Algorithm for Matrix Diagonalization over Prime Fields F_p* (source: [`spectral_diagonalization.tex`](paper/spectral_diagonalization.tex)) |
+| [`Linear_Algebra_finite_parallel.cu`](Linear_Algebra_finite_parallel.cu) | The CUDA code behind the paper's experiments: Spectral and three baselines on the GPU, with self-tests and the timing experiment |
+| [`Linear_Algebra_finite.cpp`](Linear_Algebra_finite.cpp) | The same algorithms as sequential C++17 (one CPU thread, no libraries), plus basic matrix functions over F_p |
+| [`Linear_Algebra.cpp`](Linear_Algebra.cpp) | Matrices over the rationals (exact `Ratio` type) and the reals (`long double`), C++17 |
 
-### 1. Rational Arithmetic (`Ratio` Type)
+## The paper
 
-- Exact value calculations using a custom `Ratio` type:
-    - Structure: sign bit, unsigned long long denominator and numerator
-    - Operators: `<, <=, >, >=, ==, !=, +, -, *, /`
-    - Utility functions: `normalize()`, `Ratio_print()`, `Ratio_power()`
-- **Limitations:** Square roots and non-integer exponents (e.g., `2^(1/2)`, `3^(3.4)`) are not supported. For these, use `long double`.
+A matrix A over F_p is diagonalizable over F_p if and only if A^p = A. The paper turns this criterion into an
+algorithm, Spectral, that diagonalizes such a matrix with matrix products and eliminations on small blocks
+instead of a characteristic polynomial. For a divisor D of p-1 the eigenvalues of Y = A^((p-1)/D) are D-th roots
+of unity or zero; a Fourier split applies all spectral projectors of Y to a random block at once, and the
+resulting blocks are refined along the remaining prime factors of p-1 or finished by a local solver. A rank
+identity certifies every split (Las Vegas).
 
----
+On an RTX 5080 with n = 16000, Spectral is 2.1 to 6.1 times faster than block Keller-Gehrig (BKG, the fastest of
+the baselines) for the four primes p < n, equal at p = 65537, and 1.1 to 3.4 times slower for larger p. For
+p <= n the BKG implementation has to fall back to Keller-Gehrig; the paper estimates that a reference tuned for
+that case would reduce the factors to about 1.2 to 1.9.
 
-### 2. Matrix Operations (Rational Arithmetic)
+The PDF is built from the single `.tex` file with three `pdflatex` runs (it needs `pgfplots`, no BibTeX).
 
-- Operators: `==, !=, *, +, -`
-- Functions:
-    - `matrix_transpose()`
-    - `RatioMat_to_LDMat()` – converts Ratio matrix to long double matrix
-    - `matrix_power()`
-    - `matrix_print()`
-    - `matrix_inverse()`
-    - `matrix_determinant()`
-    - `QR_decomposition()` – Q columns are orthogonal (not normalized if using Ratio)
-    - `LU_decomposition()`
-    - `Eigen_Approx()` – only for symmetric, non-singular matrices (`long double`)
-    - `Null_Space()`
-    - `Ax=b()` – finds particular solution if multiple exist
-    - `matrix_full_row_rank()` – reduces m×n matrix to r×n (or r×r if repeated with transpose)
-    - `change_of_basis_P()` – computes change-of-basis matrix between two bases
-- Supports vector multiplication and matrix-vector multiplication.
+## Linear_Algebra_finite_parallel.cu (GPU)
 
----
+`matrix_diagonalize_spectral`, `matrix_diagonalize_bkg` (block Keller-Gehrig), `matrix_diagonalize_kg`
+(Keller-Gehrig) and `matrix_diagonalize_baseline` (Hessenberg-Krylov), all on the same primitives: exact modular
+matrix products on INT8 tensor cores, blocked row reduction, a blocked Hessenberg-Krylov pipeline and AVX-512/AVX2
+CPU kernels. This is the source of the paper's measurements (the Windows copy with CRLF line endings has SHA-256
+`215345FA62209B95622ADFAEEECA78D60CB20092129291B1D0E263C27AD98DB7`).
 
-### 3. Linear Algebra over Galois Field (`Linear_Algebra_finite`)
+Requirements: an NVIDIA GPU, CUDA 12 or later, cuBLAS and oneTBB. The paper's build used Visual Studio 2022
+(MSVC 14.52), CUDA 13.2 and oneTBB 2023.0 on Windows 11 with an RTX 5080. Other builds, for example with `nvcc`
+on Linux, have not been tested.
 
-- Modular value is user-configurable and must be a prime.
-- Type: `long long` (modular arithmetic)
-- Functions:
-    - Modular routines: `inverse()`, `power()`, `gcd()`, `decompose()`, `divisor()`, `Extended_Euclid()`
-    - Matrix operators: `==, !=, *, +, -, |` (diagonal expansion)
-    - `matrix_transpose()`
-    - `matrix_power()`
-    - `matrix_rank()`
-    - `matrix_inverse()`
-    - `matrix_determinant()`
-    - `Null_Space()`
-    - `Ax=b()` – finds particular solution if more than one exists
-    - `is_in()` – checks if vector is in column space of matrix
-    - Eigenvalue decomposition:
-        - `matrix_diagonalize_BF()` – brute force all values 1 to p-1
-        - `matrix_diagonalize_henry()` – fastest i found (see 'O(n^3) Diagonalization over Fp via the A^p=A criterion.pdf')
+Without arguments the program runs the self-tests and then the full experiment of `main()` (seven primes, n up
+to 16000, five trials each), which takes hours. Shorter runs:
 
----
+```
+--selftest-only                 only the self-tests
+--primes 65537,131071 --n 1000,2000 --trials 3 --methods spectral,bkg
+--seed 4242                     reproducible test matrices
+```
 
-### 4. Parallel Galois Field Computing (`Linear_Algebra_finite_parallel`)
+An unknown option prints the full list (also in `BL_USAGE` near the end of the file).
 
-- Modified version of `Linear_Algebra_finite` for parallel computing.
-- Uses `tbb` to accelerate computations.
-- Advanced workload distribution: e.g., in `matrix_diagonalize_henry`.
+## Linear_Algebra_finite.cpp (sequential)
 
----
+The sequential version of the CUDA code: the same four methods with the same steps and decisions, on one CPU
+thread in plain C++17 (no GPU, TBB or other libraries).
 
-## Usage
+```cpp
+MOD = 65537;                                   // a prime below 2^31
+vector<vector<long long>> A = ...;             // n x n, diagonalizable over F_p
+BlFlatOut R;
+matrix_diagonalize_spectral(A, R);             // or matrix_diagonalize_bkg, _kg, _baseline
+// R.S: n x n eigenvector matrix (row-major, eigenvectors as columns), R.lam: eigenvalues, A S = S diag(lam)
 
-- All functionality is accessed via the `main()` function in each file.
+Matrix S, D;                                   // Matrix = vector<vector<long long>>
+matrix_diagonalize(A, S, D);                   // checked: S^{-1} A S = D; std::domain_error if A^p != A
+```
 
+Also over F_p: `is_diagonalizable` (A^p = A), `verify_diagonalization`, `matrix_rank`, `matrix_determinant`,
+`matrix_inverse`, `Null_Space`, `Ax_b`, `is_in`, `matrix_power`, `matrix_transpose`, `I_n`, the operators
+`* + -`, and `power` and `inverse` for numbers mod p.
 
+```
+g++ -O2 -std=c++17 Linear_Algebra_finite.cpp -o la_finite      (MSVC: cl /O2 /std:c++17 /EHsc Linear_Algebra_finite.cpp)
+./la_finite                   self-tests for 13 primes from 2 to 2147483579, then a small timing comparison
+./la_finite test              self-tests only
+./la_finite 65537 500         one random diagonalizable 500 x 500 matrix: every method, timed and checked exactly
+./la_finite 257 300 spectral  the same with one method (spectral, bkg, kg or hk)
+```
 
----
+The timings are single-thread CPU timings and do not reproduce the paper's GPU comparison: Spectral gains from
+fast matrix products on tensor cores, and on one CPU core the Hessenberg-Krylov baseline is usually the fastest
+of the four methods.
 
-## Best Practices
+## Linear_Algebra.cpp (rationals and reals)
 
-- Use the `Ratio` type for exact arithmetic when integer/fraction results are required.
-- For operations requiring square roots, non-integer powers, or normalization, use `long double`.
-- Use the Galois field module for all modular arithmetic, ensuring your modulus is prime.
-- Employ the parallel version for large matrices, but prefer the serial implementation for smaller sizes or if strict correctness is essential.
+Templates for T = `Ratio` (exact) or `long double`:
 
----
+- `Ratio`: a sign bit with an unsigned 64-bit numerator and denominator, always in lowest terms. `+ - * /` (also
+  with integers), `< <= > >= == !=`, `normalize()`, `value()`, `Ratio_print()`, `Ratio_power()`. A result that
+  does not fit in 64 bits throws `std::overflow_error` instead of being silently wrong.
+- Operators `== != * + -` for matrices, matrix times vector, dot product, scalar times vector. For `long double`,
+  `==` compares with a tolerance and eliminations pivot on the entry of largest magnitude.
+- `I_n`, `matrix_transpose`, `matrix_power`, `matrix_rank`, `matrix_determinant`, `matrix_inverse`,
+  `Null_Space` (the special solutions as columns), `Ax_b` (a particular solution), `matrix_full_row_rank`,
+  `change_of_basis_P`, `LU_decomposition` (without row exchanges), `QR_decomposition` (Gram-Schmidt; for `Ratio`
+  the columns of Q are orthogonal but not normalized), `Eigen_Approx` (QR algorithm for symmetric `long double`
+  matrices), `RatioMat_to_LDMat`, `matrix_print`, `vector_print`.
+- Errors throw exceptions with a message (`std::domain_error` for a singular matrix, `std::invalid_argument` for
+  sizes that do not match).
 
-## Summary Table
+```
+g++ -O2 -std=c++17 Linear_Algebra.cpp -o la_real
+./la_real                     an exact least-squares example, then self-checks of every function
+```
 
-| Module | Numeric Type | Key Features |
-| --- | --- | --- |
-| Linear_Algebra_Matrix | Ratio / long double | Exact matrix, vector ops; QR/LU/Eigen |
-| Linear_Algebra_finite | long long (mod prime) | Modular matrix ops; null space; eigenvalues |
-| Linear_Algebra_finite_parallel | long long (mod prime) | Parallel matrix ops for large N |
+## History
 
----
-
-## Documentation
-
-- Every function is documented with comments.
-- For deeper mathematical and algorithmic explanations, see the inline documentation and (where referenced) supplementary documents in the repository.
-
----
-
-## Acknowledgement
-
-Good luck with your computations and mathematical research!
+The 9-page note *O(n^3) Diagonalization over Fp via the A^p=A criterion* and its prime tables (`*.bin`) are
+replaced by the paper and by the new code, which needs no tables. The key reconstruction code (fake Shamir
+shares) moved to a separate repository.
